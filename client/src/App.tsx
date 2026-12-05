@@ -30,6 +30,7 @@ import {
 import { ChainProgress } from './components/ChainProgress';
 import { Header } from './components/Header';
 import { AlertIcon, CheckCircleIcon } from './components/Icons';
+import { DeletePlaylistDialog } from './components/DeletePlaylistDialog';
 import { ImportPlexPlaylistDialog } from './components/ImportPlexPlaylistDialog';
 import { LiveAnnouncer } from './components/LiveAnnouncer';
 import { PlaylistEditor } from './components/PlaylistEditor';
@@ -53,6 +54,7 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [playlistToDelete, setPlaylistToDelete] = useState<PlaylistSummary | null>(null);
   const [syncingLibrary, setSyncingLibrary] = useState(false);
   const [syncingPlaylist, setSyncingPlaylist] = useState(false);
   const [pullingPlaylist, setPullingPlaylist] = useState(false);
@@ -159,16 +161,23 @@ export function App() {
     }
   };
 
-  const handleDeletePlaylist = async (playlist: PlaylistSummary) => {
-    try {
-      await deletePlaylistApi(playlist.id);
-      setPlaylists((prev) => prev.filter((p) => p.id !== playlist.id));
-      if (activePlaylist?.id === playlist.id) {
-        setActivePlaylist(null);
-      }
+  const handleConfirmDeletePlaylist = async (
+    playlist: PlaylistSummary,
+    deleteFromPlex: boolean,
+  ) => {
+    const res = await deletePlaylistApi(playlist.id, deleteFromPlex);
+    setPlaylists((prev) => prev.filter((p) => p.id !== playlist.id));
+    if (activePlaylist?.id === playlist.id) {
+      setActivePlaylist(null);
+    }
+    if (res.deletedFromPlex) {
+      announceSuccess(`Deleted "${playlist.name}" from PlexBrainz and Plex.`);
+    } else if (deleteFromPlex && playlist.plexPlaylistId) {
+      announceSuccess(
+        `Deleted local playlist "${playlist.name}" (it was already missing on Plex).`,
+      );
+    } else {
       announceSuccess(`Deleted local playlist "${playlist.name}".`);
-    } catch (err) {
-      announceError(err instanceof Error ? err.message : 'Failed to delete playlist.');
     }
   };
 
@@ -379,7 +388,7 @@ export function App() {
             setBanner(null);
           }}
           onImportFromPlex={() => setImportOpen(true)}
-          onDeletePlaylist={(pl) => void handleDeletePlaylist(pl)}
+          onDeletePlaylist={(pl) => setPlaylistToDelete(pl)}
         />
 
         <main className="main-content">
@@ -509,6 +518,12 @@ export function App() {
         onClose={() => setImportOpen(false)}
         onImport={handleImportPlexPlaylist}
         onOpenExisting={(localId) => void handleSelectPlaylist(localId)}
+      />
+
+      <DeletePlaylistDialog
+        playlist={playlistToDelete}
+        onClose={() => setPlaylistToDelete(null)}
+        onConfirm={handleConfirmDeletePlaylist}
       />
 
       <LiveAnnouncer

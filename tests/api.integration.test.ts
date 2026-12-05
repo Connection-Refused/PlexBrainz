@@ -150,6 +150,9 @@ describe('PlexBrainz HTTP API Integration', () => {
           (method === 'PUT' || method === 'DELETE') &&
           url.pathname.startsWith('/playlists/plex-existing-42')
         ) {
+          if (method === 'DELETE' && url.pathname === '/playlists/plex-existing-42') {
+            plexPlaylistSyncCalls.push('DELETE /playlists/plex-existing-42');
+          }
           return jsonResponse({});
         }
       }
@@ -436,5 +439,18 @@ describe('PlexBrainz HTTP API Integration', () => {
     assert.equal(pullOkRes.status, 200);
     const pulledBody = (await pullOkRes.json()) as { playlist: PlaylistDetail };
     assert.equal(pulledBody.playlist.tracks.length, 2);
+
+    // 11. Delete imported playlist from both PlexBrainz and Plex
+    const deleteBothRes = await fetch(`${baseUrl}/api/playlists/${importedId}?deleteFromPlex=1`, {
+      method: 'DELETE',
+    });
+    assert.equal(deleteBothRes.status, 200);
+    const deleteBothBody = (await deleteBothRes.json()) as {
+      deleted: boolean;
+      deletedFromPlex: boolean;
+    };
+    assert.equal(deleteBothBody.deleted, true);
+    assert.equal(deleteBothBody.deletedFromPlex, true);
+    assert.ok(plexPlaylistSyncCalls.includes('DELETE /playlists/plex-existing-42'));
   });
 });

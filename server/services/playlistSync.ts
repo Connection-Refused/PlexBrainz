@@ -248,6 +248,39 @@ export class PlaylistSyncService {
     };
   }
 
+  async deletePlaylist(
+    playlistId: number,
+    options: { deleteFromPlex?: boolean; signal?: AbortSignal } = {},
+  ): Promise<{ deleted: true; deletedFromPlex: boolean }> {
+    const existing = this.playlistRepo.getPlaylistSummary(playlistId);
+    if (!existing) {
+      throw new PlaylistSyncError(`Playlist #${playlistId} not found.`, 404);
+    }
+
+    let deletedFromPlex = false;
+    if (options.deleteFromPlex && existing.plexPlaylistId) {
+      const { plexUrl, plexToken } = this.requirePlexConfig();
+      try {
+        await this.plexClient.deletePlaylist(
+          plexUrl,
+          plexToken,
+          existing.plexPlaylistId,
+          options.signal,
+        );
+        deletedFromPlex = true;
+      } catch (err) {
+        if (err instanceof PlexClientError && err.statusCode === 404) {
+          deletedFromPlex = false;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    this.playlistRepo.deletePlaylist(playlistId);
+    return { deleted: true, deletedFromPlex };
+  }
+
   /**
    * Syncs a locally stored SQLite playlist to Plex Media Server.
    * - Creates a new Plex audio playlist (`POST /playlists`) using the first chunk,

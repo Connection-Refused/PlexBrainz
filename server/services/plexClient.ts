@@ -508,6 +508,16 @@ export class PlexClient {
     await this.requestJson<unknown>(plexUrl, plexToken, query, 'PUT', signal);
   }
 
+  async deletePlaylist(
+    plexUrl: string,
+    plexToken: string,
+    plexPlaylistId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const query = `/playlists/${encodeURIComponent(plexPlaylistId)}`;
+    await this.requestJson<unknown>(plexUrl, plexToken, query, 'DELETE', signal);
+  }
+
   async listAudioPlaylists(
     plexUrl: string,
     plexToken: string,

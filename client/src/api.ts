@@ -143,9 +143,13 @@ export async function renamePlaylistApi(id: number, name: string): Promise<Playl
   return data.playlist;
 }
 
-export async function deletePlaylistApi(id: number): Promise<void> {
-  const res = await fetch(`/api/playlists/${id}`, { method: 'DELETE' });
-  await parseJsonResponse<{ deleted: boolean }>(res);
+export async function deletePlaylistApi(
+  id: number,
+  deleteFromPlex = false,
+): Promise<{ deleted: boolean; deletedFromPlex: boolean }> {
+  const qs = deleteFromPlex ? '?deleteFromPlex=1' : '';
+  const res = await fetch(`/api/playlists/${id}${qs}`, { method: 'DELETE' });
+  return parseJsonResponse<{ deleted: boolean; deletedFromPlex: boolean }>(res);
 }
 
 export async function addTrackToPlaylistApi(

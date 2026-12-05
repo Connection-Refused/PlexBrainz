@@ -410,4 +410,73 @@ describe('Plex Playlist Sync Service', () => {
       database.close();
     }
   });
+
+  it('deletes a playlist locally or from both PlexBrainz and Plex (handling 404 on Plex)', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const env = loadEnvDefaults({
+        PLEX_URL: 'http://plex.local:32400',
+        PLEX_TOKEN: 'plex-token-xyz',
+      });
+      const settingsRepo = new SettingsRepo(database, env);
+      const playlistRepo = new PlaylistRepo(database);
+
+      const deletedCalls: string[] = [];
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString());
+        if (init?.method === 'DELETE' && url.pathname === '/playlists/pl-1') {
+          deletedCalls.push(url.pathname);
+          return jsonResponse({});
+        }
+        if (init?.method === 'DELETE' && url.pathname === '/playlists/pl-missing') {
+          deletedCalls.push(url.pathname);
+          return new Response('Not Found', { status: 404 });
+        }
+        return new Response('Unexpected', { status: 500 });
+      };
+
+      const syncService = new PlaylistSyncService(
+        settingsRepo,
+        playlistRepo,
+        new PlexClient({ fetchFn: mockFetch }),
+      );
+
+      // 1. Local-only delete even when linked to Plex
+      const p1 = playlistRepo.createImportedPlaylist({
+        name: 'Keep On Plex',
+        plexPlaylistId: 'pl-keep',
+        plexSyncedAt: new Date().toISOString(),
+        tracks: [],
+      });
+      const res1 = await syncService.deletePlaylist(p1.id, { deleteFromPlex: false });
+      assert.deepEqual(res1, { deleted: true, deletedFromPlex: false });
+      assert.equal(playlistRepo.getPlaylistSummary(p1.id), null);
+      assert.equal(deletedCalls.length, 0);
+
+      // 2. Delete from both local and Plex
+      const p2 = playlistRepo.createImportedPlaylist({
+        name: 'Delete Everywhere',
+        plexPlaylistId: 'pl-1',
+        plexSyncedAt: new Date().toISOString(),
+        tracks: [],
+      });
+      const res2 = await syncService.deletePlaylist(p2.id, { deleteFromPlex: true });
+      assert.deepEqual(res2, { deleted: true, deletedFromPlex: true });
+      assert.equal(playlistRepo.getPlaylistSummary(p2.id), null);
+      assert.deepEqual(deletedCalls, ['/playlists/pl-1']);
+
+      // 3. Delete when Plex already returns 404 -> still deletes locally cleanly
+      const p3 = playlistRepo.createImportedPlaylist({
+        name: 'Already Gone On Plex',
+        plexPlaylistId: 'pl-missing',
+        plexSyncedAt: new Date().toISOString(),
+        tracks: [],
+      });
+      const res3 = await syncService.deletePlaylist(p3.id, { deleteFromPlex: true });
+      assert.deepEqual(res3, { deleted: true, deletedFromPlex: false });
+      assert.equal(playlistRepo.getPlaylistSummary(p3.id), null);
+    } finally {
+      database.close();
+    }
+  });
 });

@@ -176,18 +176,31 @@ export function createPlaylistsRouter(deps: {
     res.json({ playlist: deps.playlistRepo.getPlaylist(id) });
   });
 
-  router.delete('/:id', (req, res) => {
+  router.delete('/:id', async (req, res) => {
     const id = parseIdParam(req.params.id);
     if (!id) {
       res.status(400).json({ error: 'Invalid playlist ID.' });
       return;
     }
-    const deleted = deps.playlistRepo.deletePlaylist(id);
-    if (!deleted) {
-      res.status(404).json({ error: `Playlist #${id} not found.` });
-      return;
+    const deleteFromPlex =
+      req.query.deleteFromPlex === '1' ||
+      req.query.deleteFromPlex === 'true' ||
+      req.body?.deleteFromPlex === true;
+
+    try {
+      const result = await deps.playlistSync.deletePlaylist(id, { deleteFromPlex });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof PlaylistSyncError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (err instanceof PlexClientError) {
+        res.status(502).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
     }
-    res.json({ deleted: true });
   });
 
   router.post('/:id/tracks', (req, res) => {
