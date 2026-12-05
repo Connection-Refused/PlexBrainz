@@ -1,0 +1,141 @@
+export interface PlexMusicSection {
+  key: string;
+  title: string;
+  type: string;
+  uuid?: string;
+}
+
+export interface LibraryTrack {
+  ratingKey: string;
+  sectionId: string;
+  title: string;
+  artist: string;
+  albumArtist: string;
+  album: string;
+  durationMs: number;
+  trackNumber: number | null;
+  discNumber: number | null;
+  year: number | null;
+  thumb: string | null;
+  syncedAt: string;
+}
+
+export type PlaylistStatus = 'building' | 'draft' | 'synced' | 'modified';
+
+export type ChainStopReason = 'limit_reached' | 'dead_end' | 'cancelled' | 'error';
+
+export interface PlaylistTrack {
+  id: number;
+  playlistId: number;
+  position: number;
+  ratingKey: string;
+  title: string;
+  artist: string;
+  album: string;
+  durationMs: number;
+  thumb: string | null;
+  matchScore: number | null;
+  sourceSeedRatingKey: string | null;
+  candidateRank: number | null;
+}
+
+export interface PlaylistSummary {
+  id: number;
+  name: string;
+  seedRatingKey: string | null;
+  targetLimit: number;
+  status: PlaylistStatus;
+  stopReason: ChainStopReason | null;
+  plexPlaylistId: string | null;
+  plexSyncedAt: string | null;
+  trackCount: number;
+  totalDurationMs: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PlaylistDetail extends PlaylistSummary {
+  tracks: PlaylistTrack[];
+}
+
+export interface AppSettings {
+  plexUrl: string;
+  plexToken: string;
+  plexMachineId: string;
+  plexSectionIds: string[];
+  lastfmApiKey: string;
+  syncIntervalMinutes: number;
+}
+
+export interface PublicSettings {
+  plexUrl: string;
+  hasPlexToken: boolean;
+  plexMachineId: string;
+  plexSectionIds: string[];
+  hasLastfmApiKey: boolean;
+  syncIntervalMinutes: number;
+}
+
+export interface UpdateSettingsPayload {
+  plexUrl?: string;
+  plexToken?: string;
+  clearPlexToken?: boolean;
+  plexSectionIds?: string[];
+  lastfmApiKey?: string;
+  clearLastfmApiKey?: boolean;
+  syncIntervalMinutes?: number;
+}
+
+export interface SyncRunRecord {
+  id: number;
+  startedAt: string;
+  finishedAt: string | null;
+  status: 'running' | 'success' | 'error';
+  tracksSynced: number;
+  tracksRemoved: number;
+  sectionsSynced: string[];
+  errorMessage: string | null;
+}
+
+export interface LibraryStatus {
+  totalTracks: number;
+  totalArtists: number;
+  totalAlbums: number;
+  syncing: boolean;
+  syncIntervalMinutes: number;
+  nextScheduledSyncAt: string | null;
+  lastRun: SyncRunRecord | null;
+}
+
+export interface ChainStepEvent {
+  type: 'started' | 'hop' | 'dead_end' | 'completed' | 'cancelled' | 'error';
+  playlistId: number;
+  currentCount: number;
+  targetLimit: number;
+  seedTrack?: {
+    ratingKey: string;
+    title: string;
+    artist: string;
+  };
+  addedTrack?: PlaylistTrack;
+  candidatesChecked?: number;
+  skippedMissing?: number;
+  skippedDuplicate?: number;
+  stopReason?: ChainStopReason;
+  message: string;
+}
+
+export interface GeneratePlaylistRequest {
+  seedRatingKey: string;
+  limit: number;
+  name?: string;
+}
+
+export interface PlexTestResult {
+  ok: boolean;
+  friendlyName?: string;
+  machineIdentifier?: string;
+  version?: string;
+  sections?: PlexMusicSection[];
+  error?: string;
+}

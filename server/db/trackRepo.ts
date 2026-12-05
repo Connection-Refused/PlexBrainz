@@ -1,0 +1,418 @@
+import type { AppDatabase } from './database.js';
+import {
+  normalizeExact,
+  normalizeLooseArtist,
+  normalizeLooseTitle,
+} from '../services/normalize.js';
+import type { LibraryTrack, SyncRunRecord } from '../../shared/types.js';
+
+export interface UpsertTrackInput {
+  ratingKey: string;
+  sectionId: string;
+  title: string;
+  artist: string;
+  albumArtist: string;
+  album: string;
+  durationMs: number;
+  trackNumber: number | null;
+  discNumber: number | null;
+  year: number | null;
+  thumb: string | null;
+}
+
+interface TrackRow {
+  rating_key: string;
+  section_id: string;
+  title: string;
+  artist: string;
+  album_artist: string;
+  album: string;
+  duration_ms: number;
+  track_number: number | null;
+  disc_number: number | null;
+  year: number | null;
+  thumb: string | null;
+  synced_at: string;
+}
+
+interface SyncRunRow {
+  id: number;
+  started_at: string;
+  finished_at: string | null;
+  status: 'running' | 'success' | 'error';
+  tracks_synced: number;
+  tracks_removed: number;
+  sections_synced: string;
+  error_message: string | null;
+}
+
+function mapTrackRow(row: TrackRow): LibraryTrack {
+  return {
+    ratingKey: String(row.rating_key),
+    sectionId: String(row.section_id),
+    title: String(row.title),
+    artist: String(row.artist),
+    albumArtist: String(row.album_artist),
+    album: String(row.album),
+    durationMs: Number(row.duration_ms) || 0,
+    trackNumber: row.track_number !== null && row.track_number !== undefined ? Number(row.track_number) : null,
+    discNumber: row.disc_number !== null && row.disc_number !== undefined ? Number(row.disc_number) : null,
+    year: row.year !== null && row.year !== undefined ? Number(row.year) : null,
+    thumb: row.thumb ? String(row.thumb) : null,
+    syncedAt: String(row.synced_at),
+  };
+}
+
+function mapSyncRunRow(row: SyncRunRow): SyncRunRecord {
+  let sections: string[] = [];
+  try {
+    const parsed = JSON.parse(row.sections_synced);
+    if (Array.isArray(parsed)) sections = parsed.map(String);
+  } catch {
+    sections = [];
+  }
+  return {
+    id: Number(row.id),
+    startedAt: String(row.started_at),
+    finishedAt: row.finished_at ? String(row.finished_at) : null,
+    status: row.status,
+    tracksSynced: Number(row.tracks_synced) || 0,
+    tracksRemoved: Number(row.tracks_removed) || 0,
+    sectionsSynced: sections,
+    errorMessage: row.error_message ? String(row.error_message) : null,
+  };
+}
+
+function buildFtsQuery(raw: string): string | null {
+  const tokens = raw
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/["'*^:()+-]/g, '').trim())
+    .filter((t) => t.length > 0);
+  if (tokens.length === 0) return null;
+  return tokens.map((t) => `"${t}"*`).join(' AND ');
+}
+
+export class TrackRepo {
+  constructor(private readonly database: AppDatabase) {}
+
+  /**
+   * Atomically replaces the cached library tracks with the latest snapshot
+   * from Plex, pruning tracks removed from Plex or deselected sections.
+   */
+  syncLibrarySnapshot(
+    tracks: UpsertTrackInput[],
+    syncedAt: string = new Date().toISOString(),
+  ): { upserted: number; removed: number } {
+    return this.database.transaction(() => {
+      const upsertStmt = this.database.db.prepare(`
+        INSERT INTO tracks (
+          rating_key, section_id, title, artist, album_artist, album,
+          duration_ms, track_number, disc_number, year, thumb,
+          norm_artist, norm_album_artist, norm_title,
+          loose_artist, loose_album_artist, loose_title,
+          synced_at
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, ?,
+          ?
+        )
+        ON CONFLICT(rating_key) DO UPDATE SET
+          section_id = excluded.section_id,
+          title = excluded.title,
+          artist = excluded.artist,
+          album_artist = excluded.album_artist,
+          album = excluded.album,
+          duration_ms = excluded.duration_ms,
+          track_number = excluded.track_number,
+          disc_number = excluded.disc_number,
+          year = excluded.year,
+          thumb = excluded.thumb,
+          norm_artist = excluded.norm_artist,
+          norm_album_artist = excluded.norm_album_artist,
+          norm_title = excluded.norm_title,
+          loose_artist = excluded.loose_artist,
+          loose_album_artist = excluded.loose_album_artist,
+          loose_title = excluded.loose_title,
+          synced_at = excluded.synced_at
+      `);
+
+      for (const track of tracks) {
+        const artist = track.artist.trim() || track.albumArtist.trim() || 'Unknown Artist';
+        const albumArtist = track.albumArtist.trim() || artist;
+        const title = track.title.trim();
+        const album = track.album.trim();
+
+        upsertStmt.run(
+          track.ratingKey,
+          track.sectionId,
+          title,
+          artist,
+          albumArtist,
+          album,
+          Math.max(0, Math.floor(track.durationMs || 0)),
+          track.trackNumber,
+          track.discNumber,
+          track.year,
+          track.thumb,
+          normalizeExact(artist),
+          normalizeExact(albumArtist),
+          normalizeExact(title),
+          normalizeLooseArtist(artist),
+          normalizeLooseArtist(albumArtist),
+          normalizeLooseTitle(title),
+          syncedAt,
+        );
+      }
+
+      const deleteResult = this.database.db
+        .prepare('DELETE FROM tracks WHERE synced_at != ?')
+        .run(syncedAt);
+
+      return {
+        upserted: tracks.length,
+        removed: Number(deleteResult.changes) || 0,
+      };
+    });
+  }
+
+  getByRatingKey(ratingKey: string): LibraryTrack | null {
+    const row = this.database.db
+      .prepare('SELECT * FROM tracks WHERE rating_key = ?')
+      .get(ratingKey) as TrackRow | undefined;
+    return row ? mapTrackRow(row) : null;
+  }
+
+  /**
+   * Matches a Last.fm candidate `(artist, title)` against the local Plex SQLite
+   * index using tiered exact-then-loose normalized matching.
+   */
+  findMatch(
+    artist: string,
+    title: string,
+    excludeRatingKeys?: ReadonlySet<string>,
+  ): LibraryTrack | null {
+    const normArtist = normalizeExact(artist);
+    const normTitle = normalizeExact(title);
+    const looseArtist = normalizeLooseArtist(artist);
+    const looseTitle = normalizeLooseTitle(title);
+
+    if (!normArtist || !normTitle) {
+      return null;
+    }
+
+    const pickFirstAvailable = (rows: TrackRow[]): LibraryTrack | null => {
+      for (const row of rows) {
+        if (!excludeRatingKeys || !excludeRatingKeys.has(String(row.rating_key))) {
+          return mapTrackRow(row);
+        }
+      }
+      return null;
+    };
+
+    // Tier 1: Exact normalized track artist + exact normalized title
+    const exactRows = this.database.db
+      .prepare(
+        `SELECT * FROM tracks
+         WHERE norm_artist = ? AND norm_title = ?
+         ORDER BY rating_key ASC`,
+      )
+      .all(normArtist, normTitle) as unknown as TrackRow[];
+    const tier1 = pickFirstAvailable(exactRows);
+    if (tier1) return tier1;
+
+    // Tier 2: Exact normalized album artist + exact normalized title
+    const albumExactRows = this.database.db
+      .prepare(
+        `SELECT * FROM tracks
+         WHERE norm_album_artist = ? AND norm_title = ?
+         ORDER BY rating_key ASC`,
+      )
+      .all(normArtist, normTitle) as unknown as TrackRow[];
+    const tier2 = pickFirstAvailable(albumExactRows);
+    if (tier2) return tier2;
+
+    // Tier 3: Exact normalized artist + loose normalized title (handles remasters/deluxe tags)
+    const exactArtistLooseTitleRows = this.database.db
+      .prepare(
+        `SELECT * FROM tracks
+         WHERE (norm_artist = ? OR norm_album_artist = ?) AND loose_title = ?
+         ORDER BY rating_key ASC`,
+      )
+      .all(normArtist, normArtist, looseTitle) as unknown as TrackRow[];
+    const tier3 = pickFirstAvailable(exactArtistLooseTitleRows);
+    if (tier3) return tier3;
+
+    // Tier 4: Loose normalized artist + loose normalized title (handles "The " / "feat.")
+    const looseRows = this.database.db
+      .prepare(
+        `SELECT * FROM tracks
+         WHERE (loose_artist = ? OR loose_album_artist = ?) AND loose_title = ?
+         ORDER BY rating_key ASC`,
+      )
+      .all(looseArtist, looseArtist, looseTitle) as unknown as TrackRow[];
+    return pickFirstAvailable(looseRows);
+  }
+
+  searchTracks(
+    query: string,
+    limit = 30,
+    offset = 0,
+  ): { tracks: LibraryTrack[]; total: number } {
+    const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 100);
+    const safeOffset = Math.max(0, Math.floor(offset));
+    const trimmed = query.trim();
+
+    if (!trimmed) {
+      const countRow = this.database.db
+        .prepare('SELECT COUNT(*) AS total FROM tracks')
+        .get() as { total: number };
+      const rows = this.database.db
+        .prepare(
+          `SELECT * FROM tracks
+           ORDER BY artist COLLATE NOCASE ASC, album COLLATE NOCASE ASC,
+                    COALESCE(disc_number, 0) ASC, COALESCE(track_number, 0) ASC,
+                    title COLLATE NOCASE ASC
+           LIMIT ? OFFSET ?`,
+        )
+        .all(safeLimit, safeOffset) as unknown as TrackRow[];
+
+      return {
+        tracks: rows.map(mapTrackRow),
+        total: Number(countRow?.total) || 0,
+      };
+    }
+
+    const ftsQuery = buildFtsQuery(trimmed);
+    if (ftsQuery) {
+      const countRow = this.database.db
+        .prepare(
+          `SELECT COUNT(*) AS total
+           FROM tracks_fts
+           WHERE tracks_fts MATCH ?`,
+        )
+        .get(ftsQuery) as { total: number };
+      const total = Number(countRow?.total) || 0;
+
+      if (total > 0) {
+        const rows = this.database.db
+          .prepare(
+            `SELECT t.*
+             FROM tracks_fts f
+             JOIN tracks t ON t.rowid = f.rowid
+             WHERE tracks_fts MATCH ?
+             ORDER BY bm25(tracks_fts, 2.0, 1.5, 1.0), t.artist COLLATE NOCASE ASC, t.title COLLATE NOCASE ASC
+             LIMIT ? OFFSET ?`,
+          )
+          .all(ftsQuery, safeLimit, safeOffset) as unknown as TrackRow[];
+
+        return {
+          tracks: rows.map(mapTrackRow),
+          total,
+        };
+      }
+    }
+
+    // Fallback to normalized LIKE search (helps with diacritics/punctuation queries)
+    const norm = normalizeExact(trimmed);
+    const pattern = `%${norm || trimmed.toLowerCase()}%`;
+    const countRow = this.database.db
+      .prepare(
+        `SELECT COUNT(*) AS total FROM tracks
+         WHERE norm_title LIKE ? OR norm_artist LIKE ? OR LOWER(album) LIKE ?`,
+      )
+      .get(pattern, pattern, pattern) as { total: number };
+
+    const rows = this.database.db
+      .prepare(
+        `SELECT * FROM tracks
+         WHERE norm_title LIKE ? OR norm_artist LIKE ? OR LOWER(album) LIKE ?
+         ORDER BY artist COLLATE NOCASE ASC, title COLLATE NOCASE ASC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(pattern, pattern, pattern, safeLimit, safeOffset) as unknown as TrackRow[];
+
+    return {
+      tracks: rows.map(mapTrackRow),
+      total: Number(countRow?.total) || 0,
+    };
+  }
+
+  getStats(): { totalTracks: number; totalArtists: number; totalAlbums: number } {
+    const row = this.database.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total_tracks,
+           COUNT(DISTINCT norm_artist) AS total_artists,
+           COUNT(DISTINCT norm_album_artist || '::' || LOWER(album)) AS total_albums
+         FROM tracks`,
+      )
+      .get() as { total_tracks: number; total_artists: number; total_albums: number };
+
+    return {
+      totalTracks: Number(row?.total_tracks) || 0,
+      totalArtists: Number(row?.total_artists) || 0,
+      totalAlbums: Number(row?.total_albums) || 0,
+    };
+  }
+
+  startSyncRun(sections: string[], startedAt: string = new Date().toISOString()): number {
+    const result = this.database.db
+      .prepare(
+        `INSERT INTO sync_runs (started_at, status, sections_synced)
+         VALUES (?, 'running', ?)`,
+      )
+      .run(startedAt, JSON.stringify(sections));
+    return Number(result.lastInsertRowid);
+  }
+
+  completeSyncRun(
+    id: number,
+    result: {
+      status: 'success' | 'error';
+      tracksSynced?: number;
+      tracksRemoved?: number;
+      sectionsSynced?: string[];
+      errorMessage?: string | null;
+      finishedAt?: string;
+    },
+  ): void {
+    const finishedAt = result.finishedAt ?? new Date().toISOString();
+    this.database.db
+      .prepare(
+        `UPDATE sync_runs
+         SET finished_at = ?,
+             status = ?,
+             tracks_synced = COALESCE(?, tracks_synced),
+             tracks_removed = COALESCE(?, tracks_removed),
+             sections_synced = COALESCE(?, sections_synced),
+             error_message = ?
+         WHERE id = ?`,
+      )
+      .run(
+        finishedAt,
+        result.status,
+        result.tracksSynced ?? null,
+        result.tracksRemoved ?? null,
+        result.sectionsSynced ? JSON.stringify(result.sectionsSynced) : null,
+        result.errorMessage ?? null,
+        id,
+      );
+  }
+
+  getLastSyncRun(): SyncRunRecord | null {
+    const row = this.database.db
+      .prepare('SELECT * FROM sync_runs ORDER BY id DESC LIMIT 1')
+      .get() as SyncRunRow | undefined;
+    return row ? mapSyncRunRow(row) : null;
+  }
+
+  getRecentSyncRuns(limit = 10): SyncRunRecord[] {
+    const rows = this.database.db
+      .prepare('SELECT * FROM sync_runs ORDER BY id DESC LIMIT ?')
+      .all(Math.max(1, Math.min(limit, 50))) as unknown as SyncRunRow[];
+    return rows.map(mapSyncRunRow);
+  }
+}

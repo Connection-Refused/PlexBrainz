@@ -1,0 +1,385 @@
+import type { AppDatabase } from './database.js';
+import type {
+  ChainStopReason,
+  LibraryTrack,
+  PlaylistDetail,
+  PlaylistStatus,
+  PlaylistSummary,
+  PlaylistTrack,
+} from '../../shared/types.js';
+
+export interface CreatePlaylistInput {
+  name: string;
+  seedRatingKey: string | null;
+  targetLimit: number;
+  status?: PlaylistStatus;
+}
+
+export interface AppendPlaylistTrackInput {
+  ratingKey: string;
+  title: string;
+  artist: string;
+  album: string;
+  durationMs: number;
+  thumb: string | null;
+  matchScore: number | null;
+  sourceSeedRatingKey: string | null;
+  candidateRank: number | null;
+}
+
+interface PlaylistSummaryRow {
+  id: number;
+  name: string;
+  seed_rating_key: string | null;
+  target_limit: number;
+  status: PlaylistStatus;
+  stop_reason: ChainStopReason | null;
+  plex_playlist_id: string | null;
+  plex_synced_at: string | null;
+  track_count: number;
+  total_duration_ms: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface PlaylistTrackRow {
+  id: number;
+  playlist_id: number;
+  position: number;
+  rating_key: string;
+  title: string;
+  artist: string;
+  album: string;
+  duration_ms: number;
+  thumb: string | null;
+  match_score: number | null;
+  source_seed_rating_key: string | null;
+  candidate_rank: number | null;
+}
+
+function mapSummaryRow(row: PlaylistSummaryRow): PlaylistSummary {
+  return {
+    id: Number(row.id),
+    name: String(row.name),
+    seedRatingKey: row.seed_rating_key ? String(row.seed_rating_key) : null,
+    targetLimit: Number(row.target_limit),
+    status: row.status,
+    stopReason: row.stop_reason ?? null,
+    plexPlaylistId: row.plex_playlist_id ? String(row.plex_playlist_id) : null,
+    plexSyncedAt: row.plex_synced_at ? String(row.plex_synced_at) : null,
+    trackCount: Number(row.track_count) || 0,
+    totalDurationMs: Number(row.total_duration_ms) || 0,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapTrackRow(row: PlaylistTrackRow): PlaylistTrack {
+  return {
+    id: Number(row.id),
+    playlistId: Number(row.playlist_id),
+    position: Number(row.position),
+    ratingKey: String(row.rating_key),
+    title: String(row.title),
+    artist: String(row.artist),
+    album: String(row.album),
+    durationMs: Number(row.duration_ms) || 0,
+    thumb: row.thumb ? String(row.thumb) : null,
+    matchScore:
+      row.match_score !== null && row.match_score !== undefined ? Number(row.match_score) : null,
+    sourceSeedRatingKey: row.source_seed_rating_key ? String(row.source_seed_rating_key) : null,
+    candidateRank:
+      row.candidate_rank !== null && row.candidate_rank !== undefined
+        ? Number(row.candidate_rank)
+        : null,
+  };
+}
+
+const SUMMARY_SELECT = `
+  SELECT
+    p.id,
+    p.name,
+    p.seed_rating_key,
+    p.target_limit,
+    p.status,
+    p.stop_reason,
+    p.plex_playlist_id,
+    p.plex_synced_at,
+    p.created_at,
+    p.updated_at,
+    COUNT(pt.id) AS track_count,
+    COALESCE(SUM(pt.duration_ms), 0) AS total_duration_ms
+  FROM playlists p
+  LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+`;
+
+export class PlaylistRepo {
+  constructor(private readonly database: AppDatabase) {}
+
+  createPlaylist(input: CreatePlaylistInput): PlaylistDetail {
+    const now = new Date().toISOString();
+    const status = input.status ?? 'draft';
+    const result = this.database.db
+      .prepare(
+        `INSERT INTO playlists (name, seed_rating_key, target_limit, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(input.name.trim(), input.seedRatingKey, input.targetLimit, status, now, now);
+
+    const id = Number(result.lastInsertRowid);
+    const created = this.getPlaylist(id);
+    if (!created) {
+      throw new Error('Failed to load newly created playlist');
+    }
+    return created;
+  }
+
+  listPlaylists(): PlaylistSummary[] {
+    const rows = this.database.db
+      .prepare(
+        `${SUMMARY_SELECT}
+         GROUP BY p.id
+         ORDER BY p.updated_at DESC, p.id DESC`,
+      )
+      .all() as unknown as PlaylistSummaryRow[];
+    return rows.map(mapSummaryRow);
+  }
+
+  getPlaylistSummary(id: number): PlaylistSummary | null {
+    const row = this.database.db
+      .prepare(
+        `${SUMMARY_SELECT}
+         WHERE p.id = ?
+         GROUP BY p.id`,
+      )
+      .get(id) as PlaylistSummaryRow | undefined;
+    return row ? mapSummaryRow(row) : null;
+  }
+
+  getPlaylist(id: number): PlaylistDetail | null {
+    const summary = this.getPlaylistSummary(id);
+    if (!summary) return null;
+
+    const trackRows = this.database.db
+      .prepare(
+        `SELECT * FROM playlist_tracks
+         WHERE playlist_id = ?
+         ORDER BY position ASC`,
+      )
+      .all(id) as unknown as PlaylistTrackRow[];
+
+    return {
+      ...summary,
+      tracks: trackRows.map(mapTrackRow),
+    };
+  }
+
+  appendTrack(playlistId: number, track: AppendPlaylistTrackInput, markModified = false): PlaylistTrack {
+    const now = new Date().toISOString();
+    return this.database.transaction(() => {
+      const posRow = this.database.db
+        .prepare(
+          'SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM playlist_tracks WHERE playlist_id = ?',
+        )
+        .get(playlistId) as { next_pos: number };
+      const position = Number(posRow?.next_pos) || 0;
+
+      const insert = this.database.db
+        .prepare(
+          `INSERT INTO playlist_tracks (
+             playlist_id, position, rating_key, title, artist, album,
+             duration_ms, thumb, match_score, source_seed_rating_key, candidate_rank
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          playlistId,
+          position,
+          track.ratingKey,
+          track.title,
+          track.artist,
+          track.album,
+          track.durationMs,
+          track.thumb,
+          track.matchScore,
+          track.sourceSeedRatingKey,
+          track.candidateRank,
+        );
+
+      if (markModified) {
+        this.database.db
+          .prepare(
+            `UPDATE playlists
+             SET updated_at = ?,
+                 status = CASE WHEN status = 'synced' THEN 'modified' ELSE status END
+             WHERE id = ?`,
+          )
+          .run(now, playlistId);
+      } else {
+        this.database.db
+          .prepare('UPDATE playlists SET updated_at = ? WHERE id = ?')
+          .run(now, playlistId);
+      }
+
+      const row = this.database.db
+        .prepare('SELECT * FROM playlist_tracks WHERE id = ?')
+        .get(Number(insert.lastInsertRowid)) as unknown as PlaylistTrackRow | undefined;
+
+      if (!row) {
+        throw new Error('Failed to load newly appended playlist track');
+      }
+      return mapTrackRow(row);
+    });
+  }
+
+  addLibraryTrack(playlistId: number, track: LibraryTrack): PlaylistTrack {
+    return this.appendTrack(
+      playlistId,
+      {
+        ratingKey: track.ratingKey,
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        durationMs: track.durationMs,
+        thumb: track.thumb,
+        matchScore: null,
+        sourceSeedRatingKey: null,
+        candidateRank: null,
+      },
+      true,
+    );
+  }
+
+  removeTrackById(playlistId: number, trackId: number): PlaylistDetail | null {
+    const now = new Date().toISOString();
+    const removed = this.database.transaction(() => {
+      const res = this.database.db
+        .prepare('DELETE FROM playlist_tracks WHERE playlist_id = ? AND id = ?')
+        .run(playlistId, trackId);
+      if (Number(res.changes) === 0) {
+        return false;
+      }
+
+      const remaining = this.database.db
+        .prepare('SELECT id FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC')
+        .all(playlistId) as unknown as Array<{ id: number }>;
+
+      const setNeg = this.database.db.prepare(
+        'UPDATE playlist_tracks SET position = ? WHERE id = ?',
+      );
+      remaining.forEach((row, idx) => setNeg.run(-(idx + 1), row.id));
+      remaining.forEach((row, idx) => setNeg.run(idx, row.id));
+
+      this.database.db
+        .prepare(
+          `UPDATE playlists
+           SET updated_at = ?,
+               status = CASE WHEN status = 'synced' THEN 'modified' ELSE status END
+           WHERE id = ?`,
+        )
+        .run(now, playlistId);
+
+      return true;
+    });
+
+    if (!removed) return null;
+    return this.getPlaylist(playlistId);
+  }
+
+  reorderTracks(playlistId: number, orderedTrackIds: number[]): PlaylistDetail | null {
+    const existing = this.getPlaylist(playlistId);
+    if (!existing) return null;
+
+    if (orderedTrackIds.length !== existing.tracks.length) {
+      throw new Error('Ordered track IDs length must match playlist track count');
+    }
+
+    const existingIdSet = new Set(existing.tracks.map((t) => t.id));
+    const uniqueNewIds = new Set(orderedTrackIds);
+    if (uniqueNewIds.size !== existingIdSet.size) {
+      throw new Error('Ordered track IDs must contain unique playlist track IDs');
+    }
+    for (const id of orderedTrackIds) {
+      if (!existingIdSet.has(id)) {
+        throw new Error(`Track ID ${id} does not belong to playlist ${playlistId}`);
+      }
+    }
+
+    const now = new Date().toISOString();
+    this.database.transaction(() => {
+      const updatePos = this.database.db.prepare(
+        'UPDATE playlist_tracks SET position = ? WHERE id = ? AND playlist_id = ?',
+      );
+      orderedTrackIds.forEach((id, idx) => updatePos.run(-(idx + 1), id, playlistId));
+      orderedTrackIds.forEach((id, idx) => updatePos.run(idx, id, playlistId));
+
+      this.database.db
+        .prepare(
+          `UPDATE playlists
+           SET updated_at = ?,
+               status = CASE WHEN status = 'synced' THEN 'modified' ELSE status END
+           WHERE id = ?`,
+        )
+        .run(now, playlistId);
+    });
+
+    return this.getPlaylist(playlistId);
+  }
+
+  updatePlaylist(
+    id: number,
+    patch: {
+      name?: string;
+      status?: PlaylistStatus;
+      stopReason?: ChainStopReason | null;
+      plexPlaylistId?: string | null;
+      plexSyncedAt?: string | null;
+    },
+  ): PlaylistSummary | null {
+    const existing = this.getPlaylistSummary(id);
+    if (!existing) return null;
+
+    const now = new Date().toISOString();
+    const nextName = patch.name !== undefined ? patch.name.trim() : existing.name;
+    let nextStatus = patch.status ?? existing.status;
+    if (patch.name !== undefined && patch.name.trim() !== existing.name && patch.status === undefined) {
+      if (existing.status === 'synced') {
+        nextStatus = 'modified';
+      }
+    }
+
+    const nextStopReason =
+      patch.stopReason !== undefined ? patch.stopReason : existing.stopReason;
+    const nextPlexPlaylistId =
+      patch.plexPlaylistId !== undefined ? patch.plexPlaylistId : existing.plexPlaylistId;
+    const nextPlexSyncedAt =
+      patch.plexSyncedAt !== undefined ? patch.plexSyncedAt : existing.plexSyncedAt;
+
+    this.database.db
+      .prepare(
+        `UPDATE playlists
+         SET name = ?,
+             status = ?,
+             stop_reason = ?,
+             plex_playlist_id = ?,
+             plex_synced_at = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextName,
+        nextStatus,
+        nextStopReason,
+        nextPlexPlaylistId,
+        nextPlexSyncedAt,
+        now,
+        id,
+      );
+
+    return this.getPlaylistSummary(id);
+  }
+
+  deletePlaylist(id: number): boolean {
+    const res = this.database.db.prepare('DELETE FROM playlists WHERE id = ?').run(id);
+    return Number(res.changes) > 0;
+  }
+}

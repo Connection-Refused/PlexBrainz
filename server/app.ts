@@ -1,0 +1,167 @@
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { loadEnvDefaults, type EnvDefaults } from './config.js';
+import { AppDatabase } from './db/database.js';
+import { SettingsRepo } from './db/settingsRepo.js';
+import { TrackRepo } from './db/trackRepo.js';
+import { PlaylistRepo } from './db/playlistRepo.js';
+import { PlexClient, type FetchLike } from './services/plexClient.js';
+import { LastFmClient } from './services/lastfmClient.js';
+import { LibrarySyncService } from './services/librarySync.js';
+import { PlaylistChainService } from './services/playlistChain.js';
+import { PlaylistSyncService } from './services/playlistSync.js';
+import { createSettingsRouter } from './routes/settings.js';
+import { createLibraryRouter } from './routes/library.js';
+import { createPlaylistsRouter } from './routes/playlists.js';
+
+export interface CreateAppOptions {
+  envDefaults?: Partial<EnvDefaults>;
+  dbPath?: string;
+  fetchFn?: FetchLike;
+  clientDistDir?: string;
+  chainRequestDelayMs?: number;
+  playlistSyncChunkSize?: number;
+  startScheduler?: boolean;
+}
+
+export interface AppInstance {
+  app: Express;
+  database: AppDatabase;
+  settingsRepo: SettingsRepo;
+  trackRepo: TrackRepo;
+  playlistRepo: PlaylistRepo;
+  plexClient: PlexClient;
+  lastFmClient: LastFmClient;
+  librarySync: LibrarySyncService;
+  playlistChain: PlaylistChainService;
+  playlistSync: PlaylistSyncService;
+  close: () => void;
+}
+
+export function createApp(options: CreateAppOptions = {}): AppInstance {
+  const baseDefaults = loadEnvDefaults();
+  const envDefaults: EnvDefaults = {
+    ...baseDefaults,
+    ...options.envDefaults,
+  };
+
+  const database = new AppDatabase(options.dbPath ?? envDefaults.dbPath);
+  const settingsRepo = new SettingsRepo(database, envDefaults);
+  const trackRepo = new TrackRepo(database);
+  const playlistRepo = new PlaylistRepo(database);
+
+  const plexClient = new PlexClient({ fetchFn: options.fetchFn });
+  const lastFmClient = new LastFmClient({ fetchFn: options.fetchFn });
+  const librarySync = new LibrarySyncService(settingsRepo, trackRepo, plexClient, {
+    onSyncError: (err) => {
+      console.error('[Plex.FM] Scheduled library sync failed:', err.message);
+    },
+  });
+  const playlistChain = new PlaylistChainService(
+    settingsRepo,
+    trackRepo,
+    playlistRepo,
+    lastFmClient,
+    {
+      requestDelayMs: options.chainRequestDelayMs ?? 150,
+    },
+  );
+  const playlistSync = new PlaylistSyncService(settingsRepo, playlistRepo, plexClient, {
+    chunkSize: options.playlistSyncChunkSize ?? 50,
+  });
+
+  if (options.startScheduler) {
+    librarySync.configureScheduler();
+  }
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'DENY');
+    next();
+  });
+  app.use(express.json({ limit: '1mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, service: 'plex-fm' });
+  });
+
+  app.use(
+    '/api/settings',
+    createSettingsRouter({
+      settingsRepo,
+      plexClient,
+      librarySync,
+    }),
+  );
+
+  app.use(
+    '/api/library',
+    createLibraryRouter({
+      settingsRepo,
+      trackRepo,
+      plexClient,
+      librarySync,
+    }),
+  );
+
+  app.use(
+    '/api/playlists',
+    createPlaylistsRouter({
+      trackRepo,
+      playlistRepo,
+      playlistChain,
+      playlistSync,
+    }),
+  );
+
+  // Unknown API routes return clean JSON 404
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Serve production client build when available
+  const clientDistDir = options.clientDistDir;
+  if (clientDistDir && fs.existsSync(path.join(clientDistDir, 'index.html'))) {
+    app.use(express.static(clientDistDir));
+    app.use((req, res, next) => {
+      if (req.method === 'GET' && !req.path.startsWith('/api/')) {
+        res.sendFile(path.join(clientDistDir, 'index.html'));
+        return;
+      }
+      next();
+    });
+  }
+
+  // Centralized Express error handler
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const message = err instanceof Error ? err.message : 'Internal server error';
+    const status =
+      typeof err === 'object' && err !== null && 'status' in err && typeof err.status === 'number'
+        ? err.status
+        : 500;
+    if (!res.headersSent) {
+      res.status(status).json({ error: message });
+    }
+  });
+
+  return {
+    app,
+    database,
+    settingsRepo,
+    trackRepo,
+    playlistRepo,
+    plexClient,
+    lastFmClient,
+    librarySync,
+    playlistChain,
+    playlistSync,
+    close: () => {
+      librarySync.stopScheduler();
+      database.close();
+    },
+  };
+}

@@ -1,0 +1,358 @@
+import type { SettingsRepo } from '../db/settingsRepo.js';
+import type { TrackRepo } from '../db/trackRepo.js';
+import type { PlaylistRepo } from '../db/playlistRepo.js';
+import type { LastFmClient } from './lastfmClient.js';
+import { buildCanonicalTrackKey, cleanTrackTitleForQuery } from './normalize.js';
+import type {
+  ChainStepEvent,
+  ChainStopReason,
+  LibraryTrack,
+  PlaylistDetail,
+} from '../../shared/types.js';
+
+export interface PlaylistChainOptions {
+  /** Number of similar candidates requested from Last.fm per hop */
+  similarLimit?: number;
+  /** Polite delay between Last.fm API calls (ms) */
+  requestDelayMs?: number;
+  /** Max allowed playlist size */
+  maxLimit?: number;
+}
+
+export interface GeneratePlaylistParams {
+  seedRatingKey: string;
+  limit: number;
+  name?: string;
+  onEvent?: (event: ChainStepEvent) => void;
+  signal?: AbortSignal;
+}
+
+export interface GeneratePlaylistResult {
+  playlist: PlaylistDetail;
+  stopReason: ChainStopReason;
+  hopsPerformed: number;
+  totalCandidatesChecked: number;
+  totalSkippedMissing: number;
+  totalSkippedDuplicate: number;
+}
+
+async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('Aborted'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error('Aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export class PlaylistChainService {
+  private readonly similarLimit: number;
+  private readonly requestDelayMs: number;
+  private readonly maxLimit: number;
+
+  constructor(
+    private readonly settingsRepo: SettingsRepo,
+    private readonly trackRepo: TrackRepo,
+    private readonly playlistRepo: PlaylistRepo,
+    private readonly lastFmClient: LastFmClient,
+    options: PlaylistChainOptions = {},
+  ) {
+    this.similarLimit = options.similarLimit ?? 100;
+    this.requestDelayMs = options.requestDelayMs ?? 150;
+    this.maxLimit = options.maxLimit ?? 200;
+  }
+
+  /**
+   * Builds a playlist sequentially by chaining Last.fm `track.getSimilar` calls:
+   * 1. Start with the selected Plex seed track.
+   * 2. Fetch ordered similar tracks from Last.fm (`autocorrect=1`).
+   * 3. Walk candidates in order until one matches a track in the local Plex SQLite library
+   *    that is not already in the playlist.
+   * 4. Append the matched track to the local SQLite playlist and make it the next seed track.
+   * 5. Repeat until `limit` is reached, cancelled, or no further local matches exist.
+   */
+  async generatePlaylist(params: GeneratePlaylistParams): Promise<GeneratePlaylistResult> {
+    const seedTrack = this.trackRepo.getByRatingKey(params.seedRatingKey);
+    if (!seedTrack) {
+      throw new Error(`Seed track (${params.seedRatingKey}) was not found in the local Plex library.`);
+    }
+
+    const targetLimit = Math.floor(Number(params.limit));
+    if (!Number.isFinite(targetLimit) || targetLimit < 1 || targetLimit > this.maxLimit) {
+      throw new Error(`Playlist limit must be an integer between 1 and ${this.maxLimit}.`);
+    }
+
+    const { lastfmApiKey } = this.settingsRepo.getSettings();
+    if (targetLimit > 1 && !lastfmApiKey.trim()) {
+      throw new Error('Last.fm API key is not configured. Add it in Settings first.');
+    }
+
+    const playlistName =
+      params.name?.trim() || `${seedTrack.title} — ${seedTrack.artist} Radio`;
+
+    const created = this.playlistRepo.createPlaylist({
+      name: playlistName,
+      seedRatingKey: seedTrack.ratingKey,
+      targetLimit,
+      status: 'building',
+    });
+
+    const playlistId = created.id;
+
+    // Add seed track as track #1 (position 0)
+    const seedEntry = this.playlistRepo.appendTrack(playlistId, {
+      ratingKey: seedTrack.ratingKey,
+      title: seedTrack.title,
+      artist: seedTrack.artist,
+      album: seedTrack.album,
+      durationMs: seedTrack.durationMs,
+      thumb: seedTrack.thumb,
+      matchScore: null,
+      sourceSeedRatingKey: null,
+      candidateRank: null,
+    });
+
+    const usedRatingKeys = new Set<string>([seedTrack.ratingKey]);
+    const usedCanonicalKeys = new Set<string>([
+      buildCanonicalTrackKey(seedTrack.artist, seedTrack.title),
+    ]);
+
+    params.onEvent?.({
+      type: 'started',
+      playlistId,
+      currentCount: 1,
+      targetLimit,
+      seedTrack: {
+        ratingKey: seedTrack.ratingKey,
+        title: seedTrack.title,
+        artist: seedTrack.artist,
+      },
+      addedTrack: seedEntry,
+      message: `Started chain from "${seedTrack.title}" by ${seedTrack.artist}`,
+    });
+
+    let currentSeed: LibraryTrack = seedTrack;
+    let currentCount = 1;
+    let hopsPerformed = 0;
+    let totalCandidatesChecked = 0;
+    let totalSkippedMissing = 0;
+    let totalSkippedDuplicate = 0;
+    let stopReason: ChainStopReason = 'limit_reached';
+
+    try {
+      while (currentCount < targetLimit) {
+        if (params.signal?.aborted) {
+          stopReason = 'cancelled';
+          break;
+        }
+
+        if (hopsPerformed > 0 && this.requestDelayMs > 0) {
+          await sleep(this.requestDelayMs, params.signal);
+        }
+
+        hopsPerformed += 1;
+
+        let similar = await this.lastFmClient.getSimilarTracks({
+          apiKey: lastfmApiKey,
+          artist: currentSeed.artist,
+          track: currentSeed.title,
+          limit: this.similarLimit,
+          autocorrect: 1,
+          signal: params.signal,
+        });
+
+        // Smart fallback: if Plex title had edition tags like "(2011 Remaster)"
+        // and raw lookup returned 0 results, retry once with cleaned title.
+        if (similar.length === 0) {
+          const cleanedTitle = cleanTrackTitleForQuery(currentSeed.title);
+          if (cleanedTitle && cleanedTitle.toLowerCase() !== currentSeed.title.toLowerCase()) {
+            similar = await this.lastFmClient.getSimilarTracks({
+              apiKey: lastfmApiKey,
+              artist: currentSeed.artist,
+              track: cleanedTitle,
+              limit: this.similarLimit,
+              autocorrect: 1,
+              signal: params.signal,
+            });
+          }
+        }
+
+        let matchedNext: LibraryTrack | null = null;
+        let matchedScore = 0;
+        let matchedRank = 0;
+        let hopChecked = 0;
+        let hopSkippedMissing = 0;
+        let hopSkippedDuplicate = 0;
+
+        for (let i = 0; i < similar.length; i += 1) {
+          const candidate = similar[i]!;
+          hopChecked += 1;
+          totalCandidatesChecked += 1;
+
+          const candidateCanonical = buildCanonicalTrackKey(candidate.artist, candidate.name);
+          if (usedCanonicalKeys.has(candidateCanonical)) {
+            hopSkippedDuplicate += 1;
+            totalSkippedDuplicate += 1;
+            continue;
+          }
+
+          const localMatch = this.trackRepo.findMatch(
+            candidate.artist,
+            candidate.name,
+            usedRatingKeys,
+          );
+
+          if (!localMatch) {
+            // Check whether it missed because every local copy was already used vs truly missing
+            const anyLocal = this.trackRepo.findMatch(candidate.artist, candidate.name);
+            if (anyLocal) {
+              hopSkippedDuplicate += 1;
+              totalSkippedDuplicate += 1;
+            } else {
+              hopSkippedMissing += 1;
+              totalSkippedMissing += 1;
+            }
+            continue;
+          }
+
+          const localCanonical = buildCanonicalTrackKey(localMatch.artist, localMatch.title);
+          if (usedRatingKeys.has(localMatch.ratingKey) || usedCanonicalKeys.has(localCanonical)) {
+            hopSkippedDuplicate += 1;
+            totalSkippedDuplicate += 1;
+            continue;
+          }
+
+          matchedNext = localMatch;
+          matchedScore = candidate.match;
+          matchedRank = i + 1;
+          break;
+        }
+
+        if (!matchedNext) {
+          stopReason = 'dead_end';
+          params.onEvent?.({
+            type: 'dead_end',
+            playlistId,
+            currentCount,
+            targetLimit,
+            seedTrack: {
+              ratingKey: currentSeed.ratingKey,
+              title: currentSeed.title,
+              artist: currentSeed.artist,
+            },
+            candidatesChecked: hopChecked,
+            skippedMissing: hopSkippedMissing,
+            skippedDuplicate: hopSkippedDuplicate,
+            stopReason: 'dead_end',
+            message: `No more matching tracks found after "${currentSeed.title}" (${hopChecked} Last.fm candidates checked).`,
+          });
+          break;
+        }
+
+        const addedEntry = this.playlistRepo.appendTrack(playlistId, {
+          ratingKey: matchedNext.ratingKey,
+          title: matchedNext.title,
+          artist: matchedNext.artist,
+          album: matchedNext.album,
+          durationMs: matchedNext.durationMs,
+          thumb: matchedNext.thumb,
+          matchScore: matchedScore,
+          sourceSeedRatingKey: currentSeed.ratingKey,
+          candidateRank: matchedRank,
+        });
+
+        usedRatingKeys.add(matchedNext.ratingKey);
+        usedCanonicalKeys.add(buildCanonicalTrackKey(matchedNext.artist, matchedNext.title));
+        currentCount += 1;
+
+        const previousSeed = currentSeed;
+        currentSeed = matchedNext;
+
+        params.onEvent?.({
+          type: 'hop',
+          playlistId,
+          currentCount,
+          targetLimit,
+          seedTrack: {
+            ratingKey: previousSeed.ratingKey,
+            title: previousSeed.title,
+            artist: previousSeed.artist,
+          },
+          addedTrack: addedEntry,
+          candidatesChecked: hopChecked,
+          skippedMissing: hopSkippedMissing,
+          skippedDuplicate: hopSkippedDuplicate,
+          message: `Added #${currentCount}: "${matchedNext.title}" by ${matchedNext.artist} (Last.fm rank #${matchedRank})`,
+        });
+      }
+    } catch (err) {
+      if (params.signal?.aborted) {
+        stopReason = 'cancelled';
+      } else {
+        this.playlistRepo.updatePlaylist(playlistId, {
+          status: 'draft',
+          stopReason: 'error',
+        });
+        const message = err instanceof Error ? err.message : String(err);
+        params.onEvent?.({
+          type: 'error',
+          playlistId,
+          currentCount,
+          targetLimit,
+          stopReason: 'error',
+          message,
+        });
+        throw err;
+      }
+    }
+
+    this.playlistRepo.updatePlaylist(playlistId, {
+      status: 'draft',
+      stopReason,
+    });
+
+    const finalPlaylist = this.playlistRepo.getPlaylist(playlistId);
+    if (!finalPlaylist) {
+      throw new Error('Failed to load generated playlist from database.');
+    }
+
+    if (stopReason === 'cancelled') {
+      params.onEvent?.({
+        type: 'cancelled',
+        playlistId,
+        currentCount,
+        targetLimit,
+        stopReason,
+        message: `Chaining cancelled at ${currentCount} of ${targetLimit} tracks. Draft saved locally.`,
+      });
+    } else if (stopReason === 'limit_reached') {
+      params.onEvent?.({
+        type: 'completed',
+        playlistId,
+        currentCount,
+        targetLimit,
+        stopReason,
+        message: `Playlist complete with ${currentCount} tracks.`,
+      });
+    }
+
+    return {
+      playlist: finalPlaylist,
+      stopReason,
+      hopsPerformed,
+      totalCandidatesChecked,
+      totalSkippedMissing,
+      totalSkippedDuplicate,
+    };
+  }
+}

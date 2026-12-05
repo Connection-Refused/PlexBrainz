@@ -1,0 +1,310 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { createApp, type AppInstance } from '../server/app.js';
+import type { PlaylistDetail } from '../shared/types.js';
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+describe('Plex.FM HTTP API Integration', () => {
+  let instance: AppInstance;
+  let server: Server;
+  let baseUrl: string;
+  const plexPlaylistSyncCalls: string[] = [];
+
+  before(async () => {
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      const method = init?.method ?? 'GET';
+
+      // Mock Plex server endpoints
+      if (url.hostname === 'plex.mock') {
+        if (method === 'GET' && url.pathname === '/') {
+          return jsonResponse({
+            MediaContainer: {
+              machineIdentifier: 'mock-machine-id',
+              friendlyName: 'Mock Plex Server',
+              version: '1.41.1',
+            },
+          });
+        }
+        if (method === 'GET' && url.pathname === '/library/sections') {
+          return jsonResponse({
+            MediaContainer: {
+              Directory: [{ key: '4', title: 'Lossless Music', type: 'artist', uuid: 'u4' }],
+            },
+          });
+        }
+        if (method === 'GET' && url.pathname === '/library/sections/4/all') {
+          return jsonResponse({
+            MediaContainer: {
+              totalSize: 4,
+              size: 4,
+              Metadata: [
+                {
+                  ratingKey: '10',
+                  title: 'Midnight City',
+                  grandparentTitle: 'M83',
+                  parentTitle: "Hurry Up, We're Dreaming",
+                  duration: 243000,
+                  thumb: '/library/metadata/10/thumb/1',
+                },
+                {
+                  ratingKey: '20',
+                  title: 'Nightcall',
+                  grandparentTitle: 'Kavinsky',
+                  parentTitle: 'OutRun',
+                  duration: 258000,
+                  thumb: '/library/metadata/20/thumb/1',
+                },
+                {
+                  ratingKey: '30',
+                  title: 'A Real Hero',
+                  grandparentTitle: 'College',
+                  parentTitle: 'Drive OST',
+                  duration: 267000,
+                },
+                {
+                  ratingKey: '40',
+                  title: 'Oblivion',
+                  grandparentTitle: 'Grimes',
+                  parentTitle: 'Visions',
+                  duration: 251000,
+                },
+              ],
+            },
+          });
+        }
+        if (method === 'GET' && url.pathname.includes('/thumb/')) {
+          return new Response(Uint8Array.from([0x89, 0x50, 0x4e, 0x47]), {
+            status: 200,
+            headers: { 'content-type': 'image/png' },
+          });
+        }
+        if (method === 'POST' && url.pathname === '/playlists') {
+          plexPlaylistSyncCalls.push(`${method} ${url.pathname}?${url.searchParams.toString()}`);
+          return jsonResponse({
+            MediaContainer: { Metadata: [{ ratingKey: 'plex-pl-900' }] },
+          });
+        }
+        if (method === 'PUT' && url.pathname.startsWith('/playlists/plex-pl-900')) {
+          plexPlaylistSyncCalls.push(`${method} ${url.pathname}?${url.searchParams.toString()}`);
+          return jsonResponse({});
+        }
+        if (method === 'DELETE' && url.pathname === '/playlists/plex-pl-900/items') {
+          plexPlaylistSyncCalls.push(`${method} ${url.pathname}`);
+          return jsonResponse({});
+        }
+      }
+
+      // Mock Last.fm API
+      if (url.hostname === 'ws.audioscrobbler.com') {
+        const track = url.searchParams.get('track');
+        if (track === 'Midnight City') {
+          return jsonResponse({
+            similartracks: {
+              track: [
+                { name: 'Unavailable Track', artist: { name: 'Unknown' }, match: '0.99' },
+                { name: 'Nightcall', artist: { name: 'Kavinsky' }, match: '0.92' },
+              ],
+            },
+          });
+        }
+        if (track === 'Nightcall') {
+          return jsonResponse({
+            similartracks: {
+              track: [
+                { name: 'Midnight City', artist: { name: 'M83' }, match: '0.95' },
+                { name: 'A Real Hero', artist: { name: 'College' }, match: '0.88' },
+              ],
+            },
+          });
+        }
+        return jsonResponse({ similartracks: { track: [] } });
+      }
+
+      return new Response('Unhandled mock URL: ' + url.toString(), { status: 500 });
+    };
+
+    instance = createApp({
+      dbPath: ':memory:',
+      fetchFn: mockFetch,
+      chainRequestDelayMs: 0,
+      playlistSyncChunkSize: 2,
+      envDefaults: {
+        plexUrl: '',
+        plexToken: '',
+        lastfmApiKey: '',
+        syncIntervalMinutes: 60,
+      },
+    });
+
+    await new Promise<void>((resolve) => {
+      server = instance.app.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = server.address() as AddressInfo;
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    instance.close();
+  });
+
+  it('completes full flow: configure settings, sync Plex library, chain playlist, edit locally, and sync to Plex', async () => {
+    // 1. Validate bad URL rejected on PUT /api/settings
+    const badRes = await fetch(`${baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plexUrl: 'not-a-url' }),
+    });
+    assert.equal(badRes.status, 400);
+
+    // 2. Save valid settings & confirm secrets are never echoed back raw
+    const saveRes = await fetch(`${baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        plexUrl: 'http://plex.mock:32400/',
+        plexToken: 'my-secret-token',
+        lastfmApiKey: 'my-lastfm-key',
+        syncIntervalMinutes: 120,
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const savedData = (await saveRes.json()) as {
+      settings: Record<string, unknown>;
+    };
+    assert.equal(savedData.settings.plexUrl, 'http://plex.mock:32400');
+    assert.equal(savedData.settings.hasPlexToken, true);
+    assert.equal(savedData.settings.hasLastfmApiKey, true);
+    assert.equal(savedData.settings.syncIntervalMinutes, 120);
+    assert.equal('plexToken' in savedData.settings, false);
+    assert.equal('lastfmApiKey' in savedData.settings, false);
+
+    // 3. Test Plex connection endpoint
+    const testRes = await fetch(`${baseUrl}/api/settings/test-plex`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(testRes.status, 200);
+    const testBody = (await testRes.json()) as {
+      ok: boolean;
+      friendlyName: string;
+      sections: Array<{ key: string }>;
+    };
+    assert.equal(testBody.ok, true);
+    assert.equal(testBody.friendlyName, 'Mock Plex Server');
+    assert.equal(testBody.sections[0]?.key, '4');
+
+    // 4. Sync Plex library into SQLite
+    const syncRes = await fetch(`${baseUrl}/api/library/sync`, { method: 'POST' });
+    assert.equal(syncRes.status, 200);
+    const syncBody = (await syncRes.json()) as { run: { tracksSynced: number }; status: { totalTracks: number } };
+    assert.equal(syncBody.run.tracksSynced, 4);
+    assert.equal(syncBody.status.totalTracks, 4);
+
+    // 5. Search cached tracks & verify artwork proxy
+    const searchRes = await fetch(`${baseUrl}/api/library/tracks?q=Midnight`);
+    assert.equal(searchRes.status, 200);
+    const searchBody = (await searchRes.json()) as { tracks: Array<{ ratingKey: string }> };
+    assert.equal(searchBody.tracks.length, 1);
+    assert.equal(searchBody.tracks[0]?.ratingKey, '10');
+
+    const artRes = await fetch(`${baseUrl}/api/library/art/10`);
+    assert.equal(artRes.status, 200);
+    assert.equal(artRes.headers.get('content-type'), 'image/png');
+
+    // 6. Generate sequential playlist via JSON endpoint
+    const genRes = await fetch(`${baseUrl}/api/playlists/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ seedRatingKey: '10', limit: 3, name: 'Synthwave Night' }),
+    });
+    assert.equal(genRes.status, 201);
+    const genBody = (await genRes.json()) as { playlist: PlaylistDetail; stopReason: string };
+    assert.equal(genBody.stopReason, 'limit_reached');
+    assert.deepEqual(
+      genBody.playlist.tracks.map((t) => t.ratingKey),
+      ['10', '20', '30'],
+    );
+    const playlistId = genBody.playlist.id;
+
+    // 7. Also verify SSE streaming generation endpoint works cleanly
+    const sseRes = await fetch(`${baseUrl}/api/playlists/generate?stream=1`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({ seedRatingKey: '10', limit: 2 }),
+    });
+    assert.equal(sseRes.status, 200);
+    const sseText = await sseRes.text();
+    assert.ok(sseText.includes('event: progress'));
+    assert.ok(sseText.includes('event: done'));
+
+    // 8. Edit local playlist: add manual track, reject duplicate (409), reorder, rename
+    const addRes = await fetch(`${baseUrl}/api/playlists/${playlistId}/tracks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ratingKey: '40' }),
+    });
+    assert.equal(addRes.status, 201);
+    const afterAdd = ((await addRes.json()) as { playlist: PlaylistDetail }).playlist;
+    assert.equal(afterAdd.tracks.length, 4);
+
+    const dupRes = await fetch(`${baseUrl}/api/playlists/${playlistId}/tracks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ratingKey: '40' }),
+    });
+    assert.equal(dupRes.status, 409);
+
+    // Reverse first two tracks
+    const trackIds = afterAdd.tracks.map((t) => t.id);
+    const swapped = [trackIds[1]!, trackIds[0]!, trackIds[2]!, trackIds[3]!];
+    const reorderRes = await fetch(`${baseUrl}/api/playlists/${playlistId}/reorder`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderedTrackIds: swapped }),
+    });
+    assert.equal(reorderRes.status, 200);
+    const reordered = ((await reorderRes.json()) as { playlist: PlaylistDetail }).playlist;
+    assert.deepEqual(
+      reordered.tracks.map((t) => t.ratingKey),
+      ['20', '10', '30', '40'],
+    );
+
+    const renameRes = await fetch(`${baseUrl}/api/playlists/${playlistId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Drive & Dreaming' }),
+    });
+    assert.equal(renameRes.status, 200);
+
+    // 9. Sync local SQLite playlist to Plex (chunkSize = 2 -> 2 chunks!)
+    const plexSyncRes = await fetch(`${baseUrl}/api/playlists/${playlistId}/sync`, {
+      method: 'POST',
+    });
+    assert.equal(plexSyncRes.status, 200);
+    const plexSyncBody = (await plexSyncRes.json()) as {
+      playlist: PlaylistDetail;
+      plexPlaylistId: string;
+      chunksSent: number;
+      tracksSynced: number;
+    };
+    assert.equal(plexSyncBody.plexPlaylistId, 'plex-pl-900');
+    assert.equal(plexSyncBody.chunksSent, 2);
+    assert.equal(plexSyncBody.tracksSynced, 4);
+    assert.equal(plexSyncBody.playlist.status, 'synced');
+    assert.equal(plexPlaylistSyncCalls.length, 2);
+  });
+});

@@ -1,0 +1,419 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  ChainStepEvent,
+  LibraryStatus,
+  PlaylistDetail,
+  PlaylistSummary,
+  PublicSettings,
+  UpdateSettingsPayload,
+} from '../../shared/types';
+import {
+  addTrackToPlaylistApi,
+  deletePlaylistApi,
+  fetchLibraryStatus,
+  fetchPlaylistDetail,
+  fetchPlaylists,
+  fetchSettings,
+  generatePlaylistStream,
+  removeTrackFromPlaylistApi,
+  renamePlaylistApi,
+  reorderPlaylistTracksApi,
+  saveSettings,
+  syncLibraryNow,
+  syncPlaylistToPlexApi,
+} from './api';
+import { ChainProgress } from './components/ChainProgress';
+import { Header } from './components/Header';
+import { AlertIcon, CheckCircleIcon } from './components/Icons';
+import { LiveAnnouncer } from './components/LiveAnnouncer';
+import { PlaylistEditor } from './components/PlaylistEditor';
+import { PlaylistSidebar } from './components/PlaylistSidebar';
+import { SeedSearch } from './components/SeedSearch';
+import { SettingsDialog } from './components/SettingsDialog';
+
+interface FeedbackBanner {
+  kind: 'success' | 'error';
+  message: string;
+}
+
+export function App() {
+  const [settings, setSettings] = useState<PublicSettings | null>(null);
+  const [libraryStatus, setLibraryStatus] = useState<LibraryStatus | null>(null);
+  const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
+  const [activePlaylist, setActivePlaylist] = useState<PlaylistDetail | null>(null);
+
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [syncingLibrary, setSyncingLibrary] = useState(false);
+  const [syncingPlaylist, setSyncingPlaylist] = useState(false);
+
+  const [building, setBuilding] = useState(false);
+  const [buildTarget, setBuildTarget] = useState(20);
+  const [buildCurrent, setBuildCurrent] = useState(0);
+  const [buildEvents, setBuildEvents] = useState<ChainStepEvent[]>([]);
+  const buildAbortRef = useRef<AbortController | null>(null);
+
+  const [banner, setBanner] = useState<FeedbackBanner | null>(null);
+  const [politeAnnouncement, setPoliteAnnouncement] = useState('');
+  const [assertiveAnnouncement, setAssertiveAnnouncement] = useState('');
+
+  const announcePolite = useCallback((msg: string) => {
+    setPoliteAnnouncement('');
+    setTimeout(() => setPoliteAnnouncement(msg), 50);
+  }, []);
+
+  const announceError = useCallback((msg: string) => {
+    setBanner({ kind: 'error', message: msg });
+    setAssertiveAnnouncement('');
+    setTimeout(() => setAssertiveAnnouncement(msg), 50);
+  }, []);
+
+  const announceSuccess = useCallback(
+    (msg: string) => {
+      setBanner({ kind: 'success', message: msg });
+      announcePolite(msg);
+    },
+    [announcePolite],
+  );
+
+  const refreshInitialData = useCallback(async () => {
+    try {
+      const [loadedSettings, loadedStatus, loadedPlaylists] = await Promise.all([
+        fetchSettings(),
+        fetchLibraryStatus(),
+        fetchPlaylists(),
+      ]);
+      setSettings(loadedSettings);
+      setLibraryStatus(loadedStatus);
+      setPlaylists(loadedPlaylists);
+    } catch (err) {
+      announceError(err instanceof Error ? err.message : 'Failed to load Plex.FM state.');
+    }
+  }, [announceError]);
+
+  useEffect(() => {
+    void refreshInitialData();
+  }, [refreshInitialData]);
+
+  // Keep page <title> descriptive per SPA accessibility guidance
+  useEffect(() => {
+    if (activePlaylist) {
+      document.title = `${activePlaylist.name} | Plex.FM`;
+    } else if (building) {
+      document.title = `Building Playlist (${buildCurrent}/${buildTarget}) | Plex.FM`;
+    } else {
+      document.title = 'Build Playlist | Plex.FM';
+    }
+  }, [activePlaylist, building, buildCurrent, buildTarget]);
+
+  const handleSaveSettings = async (payload: UpdateSettingsPayload) => {
+    const res = await saveSettings(payload);
+    setSettings(res.settings);
+    setLibraryStatus(res.libraryStatus);
+    announceSuccess('Settings saved.');
+  };
+
+  const handleSyncLibrary = async () => {
+    setSyncingLibrary(true);
+    setBanner(null);
+    try {
+      const res = await syncLibraryNow();
+      setLibraryStatus(res.status);
+      announceSuccess(
+        `Plex library synced: ${res.run.tracksSynced.toLocaleString()} tracks cached` +
+          (res.run.tracksRemoved > 0 ? ` (${res.run.tracksRemoved} stale removed).` : '.'),
+      );
+    } catch (err) {
+      announceError(err instanceof Error ? err.message : 'Library sync failed.');
+      try {
+        setLibraryStatus(await fetchLibraryStatus());
+      } catch {
+        // Ignore secondary status refresh error
+      }
+    } finally {
+      setSyncingLibrary(false);
+    }
+  };
+
+  const handleSelectPlaylist = async (id: number) => {
+    setBanner(null);
+    try {
+      const detail = await fetchPlaylistDetail(id);
+      setActivePlaylist(detail);
+    } catch (err) {
+      announceError(err instanceof Error ? err.message : 'Failed to load playlist.');
+    }
+  };
+
+  const handleDeletePlaylist = async (playlist: PlaylistSummary) => {
+    try {
+      await deletePlaylistApi(playlist.id);
+      setPlaylists((prev) => prev.filter((p) => p.id !== playlist.id));
+      if (activePlaylist?.id === playlist.id) {
+        setActivePlaylist(null);
+      }
+      announceSuccess(`Deleted local playlist "${playlist.name}".`);
+    } catch (err) {
+      announceError(err instanceof Error ? err.message : 'Failed to delete playlist.');
+    }
+  };
+
+  const handleGeneratePlaylist = async (params: {
+    seedRatingKey: string;
+    limit: number;
+    name?: string;
+  }) => {
+    buildAbortRef.current?.abort();
+    const controller = new AbortController();
+    buildAbortRef.current = controller;
+
+    setBuilding(true);
+    setBuildTarget(params.limit);
+    setBuildCurrent(0);
+    setBuildEvents([]);
+    setActivePlaylist(null);
+    setBanner(null);
+
+    try {
+      const result = await generatePlaylistStream(
+        params,
+        (event) => {
+          setBuildCurrent(event.currentCount);
+          setBuildEvents((prev) => [...prev, event]);
+        },
+        controller.signal,
+      );
+
+      setActivePlaylist(result.playlist);
+      setPlaylists(await fetchPlaylists());
+
+      if (result.stopReason === 'dead_end') {
+        announceSuccess(
+          `Built "${result.playlist.name}" with ${result.playlist.tracks.length} tracks (reached end of local Last.fm matches).`,
+        );
+      } else if (result.stopReason === 'cancelled') {
+        announceSuccess(
+          `Stopped early and saved "${result.playlist.name}" with ${result.playlist.tracks.length} tracks locally.`,
+        );
+      } else {
+        announceSuccess(
+          `Built "${result.playlist.name}" with ${result.playlist.tracks.length} tracks! Review and sync to Plex when ready.`,
+        );
+      }
+    } catch (err) {
+      if (controller.signal.aborted) {
+        const refreshed = await fetchPlaylists().catch(() => playlists);
+        setPlaylists(refreshed);
+        if (refreshed.length > 0 && refreshed[0]) {
+          const latest = await fetchPlaylistDetail(refreshed[0].id).catch(() => null);
+          if (latest) setActivePlaylist(latest);
+        }
+        announceSuccess('Chaining stopped. Partial playlist saved locally.');
+      } else {
+        announceError(err instanceof Error ? err.message : 'Failed to build playlist.');
+        const refreshed = await fetchPlaylists().catch(() => null);
+        if (refreshed) setPlaylists(refreshed);
+      }
+    } finally {
+      setBuilding(false);
+      buildAbortRef.current = null;
+    }
+  };
+
+  const handleCancelBuild = () => {
+    buildAbortRef.current?.abort();
+  };
+
+  const refreshSidebarLists = async (updated: PlaylistDetail) => {
+    setActivePlaylist(updated);
+    const list = await fetchPlaylists();
+    setPlaylists(list);
+  };
+
+  const handleRenamePlaylist = async (name: string) => {
+    if (!activePlaylist) return;
+    const updated = await renamePlaylistApi(activePlaylist.id, name);
+    await refreshSidebarLists(updated);
+    announceSuccess(`Renamed playlist to "${updated.name}".`);
+  };
+
+  const handleMoveTrack = async (index: number, direction: -1 | 1) => {
+    if (!activePlaylist) return;
+    const target = index + direction;
+    if (target < 0 || target >= activePlaylist.tracks.length) return;
+    const nextOrder = activePlaylist.tracks.map((t) => t.id);
+    const moved = nextOrder[index]!;
+    nextOrder[index] = nextOrder[target]!;
+    nextOrder[target] = moved;
+
+    try {
+      const updated = await reorderPlaylistTracksApi(activePlaylist.id, nextOrder);
+      await refreshSidebarLists(updated);
+      announcePolite(`Moved track to position ${target + 1}.`);
+    } catch (err) {
+      announceError(err instanceof Error ? err.message : 'Failed to reorder track.');
+    }
+  };
+
+  const handleRemoveTrack = async (trackId: number) => {
+    if (!activePlaylist) return;
+    try {
+      const updated = await removeTrackFromPlaylistApi(activePlaylist.id, trackId);
+      await refreshSidebarLists(updated);
+      announcePolite('Removed track from playlist.');
+    } catch (err) {
+      announceError(err instanceof Error ? err.message : 'Failed to remove track.');
+    }
+  };
+
+  const handleAddTrack = async (ratingKey: string) => {
+    if (!activePlaylist) return;
+    try {
+      const updated = await addTrackToPlaylistApi(activePlaylist.id, ratingKey);
+      await refreshSidebarLists(updated);
+      announcePolite('Added track to playlist.');
+    } catch (err) {
+      announceError(err instanceof Error ? err.message : 'Failed to add track.');
+    }
+  };
+
+  const handleSyncPlaylistToPlex = async () => {
+    if (!activePlaylist) return;
+    setSyncingPlaylist(true);
+    setBanner(null);
+    try {
+      const result = await syncPlaylistToPlexApi(activePlaylist.id);
+      await refreshSidebarLists(result.playlist);
+      announceSuccess(
+        `${result.createdNew ? 'Created' : 'Updated'} "${result.playlist.name}" in Plex with ${result.tracksSynced} tracks` +
+          (result.chunksSent > 1 ? ` (${result.chunksSent} batches).` : '.'),
+      );
+    } catch (err) {
+      announceError(err instanceof Error ? err.message : 'Failed to sync playlist to Plex.');
+    } finally {
+      setSyncingPlaylist(false);
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <a href="#main-content" className="skip-link visually-hidden">
+        Skip to main content
+      </a>
+
+      <Header
+        libraryStatus={libraryStatus}
+        syncing={syncingLibrary}
+        onSyncNow={() => void handleSyncLibrary()}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onGoHome={() => setActivePlaylist(null)}
+      />
+
+      <div className="app-body">
+        <PlaylistSidebar
+          playlists={playlists}
+          activePlaylistId={activePlaylist?.id ?? null}
+          onSelectPlaylist={(id) => void handleSelectPlaylist(id)}
+          onNewPlaylist={() => {
+            setActivePlaylist(null);
+            setBanner(null);
+          }}
+          onDeletePlaylist={(pl) => void handleDeletePlaylist(pl)}
+        />
+
+        <main className="main-content">
+          <div className="page-title-row">
+            <div>
+              <h1 id="main-content" className="page-heading" tabIndex={-1}>
+                {activePlaylist ? activePlaylist.name : 'Sequential Playlist Builder'}
+              </h1>
+              <p className="page-subtitle">
+                {activePlaylist
+                  ? 'Review, edit, and reorder your local SQLite draft, then sync it directly to Plex.'
+                  : 'Pick a seed track from your cached Plex library and chain similar songs sequentially via Last.fm.'}
+              </p>
+            </div>
+          </div>
+
+          {banner && (
+            <div
+              className={`banner ${banner.kind === 'error' ? 'banner-error' : 'banner-success'}`}
+              role={banner.kind === 'error' ? 'alert' : 'status'}
+            >
+              <div className="banner-body">
+                {banner.kind === 'error' ? (
+                  <AlertIcon size={18} />
+                ) : (
+                  <CheckCircleIcon size={18} />
+                )}
+                <span>{banner.message}</span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setBanner(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {building && (
+            <ChainProgress
+              currentCount={buildCurrent}
+              targetLimit={buildTarget}
+              events={buildEvents}
+              onCancel={handleCancelBuild}
+            />
+          )}
+
+          {activePlaylist ? (
+            <PlaylistEditor
+              playlist={activePlaylist}
+              syncingToPlex={syncingPlaylist}
+              onRename={handleRenamePlaylist}
+              onMoveTrack={handleMoveTrack}
+              onRemoveTrack={handleRemoveTrack}
+              onAddTrack={handleAddTrack}
+              onSyncToPlex={handleSyncPlaylistToPlex}
+              onNewChain={() => {
+                setActivePlaylist(null);
+                setBanner(null);
+              }}
+            />
+          ) : (
+            <SeedSearch
+              libraryTrackCount={libraryStatus?.totalTracks ?? 0}
+              hasLastfmKey={Boolean(settings?.hasLastfmApiKey)}
+              building={building}
+              onGenerate={(params) => void handleGeneratePlaylist(params)}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onSyncNow={() => void handleSyncLibrary()}
+              syncing={syncingLibrary}
+            />
+          )}
+        </main>
+      </div>
+
+      <footer className="app-footer">
+        <span>Plex.FM · Local SQLite music cache &amp; Last.fm sequential playlist chaining</span>
+        <span>
+          {libraryStatus?.syncIntervalMinutes
+            ? `Auto-sync every ${libraryStatus.syncIntervalMinutes} min`
+            : 'Auto-sync disabled (manual sync)'}
+        </span>
+      </footer>
+
+      <SettingsDialog
+        open={settingsOpen}
+        settings={settings}
+        onClose={() => setSettingsOpen(false)}
+        onSave={handleSaveSettings}
+      />
+
+      <LiveAnnouncer
+        politeMessage={politeAnnouncement}
+        assertiveMessage={assertiveAnnouncement}
+      />
+    </div>
+  );
+}

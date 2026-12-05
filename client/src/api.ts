@@ -1,0 +1,264 @@
+import type {
+  ChainStepEvent,
+  GeneratePlaylistRequest,
+  LibraryStatus,
+  LibraryTrack,
+  PlaylistDetail,
+  PlaylistSummary,
+  PlexMusicSection,
+  PlexTestResult,
+  PublicSettings,
+  SyncRunRecord,
+  UpdateSettingsPayload,
+} from '../../shared/types';
+
+async function parseJsonResponse<T>(response: Response): Promise<T> {
+  const data = (await response.json().catch(() => ({}))) as T & { error?: string };
+  if (!response.ok) {
+    throw new Error(data.error || `Request failed (HTTP ${response.status})`);
+  }
+  return data;
+}
+
+export async function fetchSettings(): Promise<PublicSettings> {
+  const res = await fetch('/api/settings');
+  const data = await parseJsonResponse<{ settings: PublicSettings }>(res);
+  return data.settings;
+}
+
+export async function saveSettings(
+  payload: UpdateSettingsPayload,
+): Promise<{ settings: PublicSettings; libraryStatus: LibraryStatus }> {
+  const res = await fetch('/api/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse<{ settings: PublicSettings; libraryStatus: LibraryStatus }>(res);
+}
+
+export async function testPlexConnection(payload: {
+  plexUrl?: string;
+  plexToken?: string;
+}): Promise<PlexTestResult> {
+  const res = await fetch('/api/settings/test-plex', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return (await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))) as PlexTestResult;
+}
+
+export async function fetchPlexSections(): Promise<PlexMusicSection[]> {
+  const res = await fetch('/api/settings/plex-sections');
+  const data = await parseJsonResponse<{ sections: PlexMusicSection[] }>(res);
+  return data.sections;
+}
+
+export async function fetchLibraryStatus(): Promise<LibraryStatus> {
+  const res = await fetch('/api/library/status');
+  const data = await parseJsonResponse<{ status: LibraryStatus }>(res);
+  return data.status;
+}
+
+export async function syncLibraryNow(): Promise<{ run: SyncRunRecord; status: LibraryStatus }> {
+  const res = await fetch('/api/library/sync', { method: 'POST' });
+  return parseJsonResponse<{ run: SyncRunRecord; status: LibraryStatus }>(res);
+}
+
+export async function searchLibraryTracks(
+  query: string,
+  limit = 30,
+  offset = 0,
+): Promise<{ tracks: LibraryTrack[]; total: number; limit: number; offset: number }> {
+  const params = new URLSearchParams({
+    q: query,
+    limit: String(limit),
+    offset: String(offset),
+  });
+  const res = await fetch(`/api/library/tracks?${params.toString()}`);
+  return parseJsonResponse<{ tracks: LibraryTrack[]; total: number; limit: number; offset: number }>(
+    res,
+  );
+}
+
+export async function fetchPlaylists(): Promise<PlaylistSummary[]> {
+  const res = await fetch('/api/playlists');
+  const data = await parseJsonResponse<{ playlists: PlaylistSummary[] }>(res);
+  return data.playlists;
+}
+
+export async function fetchPlaylistDetail(id: number): Promise<PlaylistDetail> {
+  const res = await fetch(`/api/playlists/${id}`);
+  const data = await parseJsonResponse<{ playlist: PlaylistDetail }>(res);
+  return data.playlist;
+}
+
+export async function renamePlaylistApi(id: number, name: string): Promise<PlaylistDetail> {
+  const res = await fetch(`/api/playlists/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+  const data = await parseJsonResponse<{ playlist: PlaylistDetail }>(res);
+  return data.playlist;
+}
+
+export async function deletePlaylistApi(id: number): Promise<void> {
+  const res = await fetch(`/api/playlists/${id}`, { method: 'DELETE' });
+  await parseJsonResponse<{ deleted: boolean }>(res);
+}
+
+export async function addTrackToPlaylistApi(
+  playlistId: number,
+  ratingKey: string,
+): Promise<PlaylistDetail> {
+  const res = await fetch(`/api/playlists/${playlistId}/tracks`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ratingKey }),
+  });
+  const data = await parseJsonResponse<{ playlist: PlaylistDetail }>(res);
+  return data.playlist;
+}
+
+export async function removeTrackFromPlaylistApi(
+  playlistId: number,
+  trackId: number,
+): Promise<PlaylistDetail> {
+  const res = await fetch(`/api/playlists/${playlistId}/tracks/${trackId}`, {
+    method: 'DELETE',
+  });
+  const data = await parseJsonResponse<{ playlist: PlaylistDetail }>(res);
+  return data.playlist;
+}
+
+export async function reorderPlaylistTracksApi(
+  playlistId: number,
+  orderedTrackIds: number[],
+): Promise<PlaylistDetail> {
+  const res = await fetch(`/api/playlists/${playlistId}/reorder`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ orderedTrackIds }),
+  });
+  const data = await parseJsonResponse<{ playlist: PlaylistDetail }>(res);
+  return data.playlist;
+}
+
+export async function syncPlaylistToPlexApi(playlistId: number): Promise<{
+  playlist: PlaylistDetail;
+  plexPlaylistId: string;
+  createdNew: boolean;
+  chunksSent: number;
+  tracksSynced: number;
+}> {
+  const res = await fetch(`/api/playlists/${playlistId}/sync`, { method: 'POST' });
+  return parseJsonResponse(res);
+}
+
+export interface GenerateStreamResult {
+  playlist: PlaylistDetail;
+  stopReason: string;
+  hopsPerformed: number;
+  totalCandidatesChecked: number;
+  totalSkippedMissing: number;
+  totalSkippedDuplicate: number;
+}
+
+/**
+ * Generates a playlist via SSE streaming so the UI displays real-time sequential
+ * Last.fm chaining progress and supports cancellation while preserving local drafts.
+ */
+export async function generatePlaylistStream(
+  payload: GeneratePlaylistRequest,
+  onProgress: (event: ChainStepEvent) => void,
+  signal?: AbortSignal,
+): Promise<GenerateStreamResult> {
+  const res = await fetch('/api/playlists/generate?stream=1', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || `Playlist generation failed (HTTP ${res.status})`);
+  }
+
+  if (!res.body) {
+    throw new Error('Streaming response body is unavailable.');
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalResult: GenerateStreamResult | null = null;
+  let streamError: string | null = null;
+
+  const processBlock = (block: string) => {
+    const lines = block.split('\n');
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice('event:'.length).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice('data:'.length).trim());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const rawJson = dataLines.join('\n');
+    const parsed = JSON.parse(rawJson);
+    if (eventName === 'progress') {
+      onProgress(parsed as ChainStepEvent);
+    } else if (eventName === 'done') {
+      finalResult = parsed as GenerateStreamResult;
+    } else if (eventName === 'error') {
+      streamError = parsed.error || 'Playlist generation failed.';
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+    let boundaryIdx = buffer.indexOf('\n\n');
+    while (boundaryIdx !== -1) {
+      const block = buffer.slice(0, boundaryIdx).trim();
+      buffer = buffer.slice(boundaryIdx + 2);
+      if (block) {
+        processBlock(block);
+      }
+      boundaryIdx = buffer.indexOf('\n\n');
+    }
+  }
+
+  if (buffer.trim()) {
+    processBlock(buffer.trim());
+  }
+
+  if (streamError) {
+    throw new Error(streamError);
+  }
+  if (!finalResult) {
+    throw new Error('Playlist generation stream closed before completing.');
+  }
+  return finalResult;
+}
+
+export function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}

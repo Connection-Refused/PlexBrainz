@@ -1,0 +1,368 @@
+import { normalizePlexUrl } from '../config.js';
+import type { UpsertTrackInput } from '../db/trackRepo.js';
+import type { PlexMusicSection } from '../../shared/types.js';
+
+export type FetchLike = typeof globalThis.fetch;
+
+export class PlexClientError extends Error {
+  public readonly statusCode?: number;
+
+  constructor(message: string, statusCode?: number) {
+    super(message);
+    this.name = 'PlexClientError';
+    this.statusCode = statusCode;
+  }
+}
+
+export interface PlexIdentity {
+  machineIdentifier: string;
+  friendlyName: string;
+  version: string;
+}
+
+interface PlexMediaContainer<T> {
+  MediaContainer?: {
+    machineIdentifier?: string;
+    friendlyName?: string;
+    version?: string;
+    size?: number;
+    totalSize?: number;
+    offset?: number;
+    Directory?: T[];
+    Metadata?: T[];
+  };
+}
+
+interface PlexDirectoryRaw {
+  key?: string | number;
+  title?: string;
+  type?: string;
+  uuid?: string;
+}
+
+interface PlexTrackRaw {
+  ratingKey?: string | number;
+  title?: string;
+  originalTitle?: string;
+  grandparentTitle?: string;
+  parentTitle?: string;
+  duration?: number | string;
+  index?: number | string;
+  parentIndex?: number | string;
+  year?: number | string;
+  parentYear?: number | string;
+  thumb?: string;
+  parentThumb?: string;
+}
+
+interface PlexPlaylistRaw {
+  ratingKey?: string | number;
+  title?: string;
+}
+
+export interface PlexClientOptions {
+  fetchFn?: FetchLike;
+  clientIdentifier?: string;
+  productName?: string;
+  productVersion?: string;
+  pageSize?: number;
+}
+
+export class PlexClient {
+  private readonly fetchFn: FetchLike;
+  private readonly clientIdentifier: string;
+  private readonly productName: string;
+  private readonly productVersion: string;
+  private readonly pageSize: number;
+
+  constructor(options: PlexClientOptions = {}) {
+    this.fetchFn = options.fetchFn ?? globalThis.fetch;
+    this.clientIdentifier = options.clientIdentifier ?? 'plex-fm-playlist-builder';
+    this.productName = options.productName ?? 'Plex.FM';
+    this.productVersion = options.productVersion ?? '1.0.0';
+    this.pageSize = options.pageSize ?? 1000;
+  }
+
+  private buildHeaders(plexToken: string, acceptJson = true): Record<string, string> {
+    const headers: Record<string, string> = {
+      'X-Plex-Token': plexToken,
+      'X-Plex-Client-Identifier': this.clientIdentifier,
+      'X-Plex-Product': this.productName,
+      'X-Plex-Version': this.productVersion,
+    };
+    if (acceptJson) {
+      headers['Accept'] = 'application/json';
+    }
+    return headers;
+  }
+
+  private requireConfig(plexUrl: string, plexToken: string): string {
+    const normalized = normalizePlexUrl(plexUrl);
+    if (!normalized) {
+      throw new PlexClientError('Plex Server URL is not configured.');
+    }
+    if (!plexToken.trim()) {
+      throw new PlexClientError('Plex Token is not configured.');
+    }
+    return normalized;
+  }
+
+  private async requestJson<T>(
+    plexUrl: string,
+    plexToken: string,
+    pathWithQuery: string,
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE' = 'GET',
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const baseUrl = this.requireConfig(plexUrl, plexToken);
+    const url = `${baseUrl}${pathWithQuery}`;
+
+    let response: Response;
+    try {
+      response = await this.fetchFn(url, {
+        method,
+        headers: this.buildHeaders(plexToken, true),
+        signal,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new PlexClientError(`Unable to reach Plex server at ${baseUrl}: ${msg}`);
+    }
+
+    if (!response.ok) {
+      let detail = '';
+      try {
+        const bodyText = await response.text();
+        if (bodyText && bodyText.length < 300) {
+          detail = ` (${bodyText.trim()})`;
+        }
+      } catch {
+        // Ignore unreadable error body
+      }
+      if (response.status === 401 || response.status === 403) {
+        throw new PlexClientError(
+          `Plex authentication failed (HTTP ${response.status}). Check your X-Plex-Token.`,
+          response.status,
+        );
+      }
+      throw new PlexClientError(
+        `Plex API request failed with HTTP ${response.status} on ${method} ${pathWithQuery}${detail}`,
+        response.status,
+      );
+    }
+
+    const contentType = response.headers.get('content-type') ?? '';
+    const text = await response.text();
+    if (!text.trim()) {
+      return {} as T;
+    }
+    if (contentType.includes('json') || text.trim().startsWith('{')) {
+      try {
+        return JSON.parse(text) as T;
+      } catch (err) {
+        throw new PlexClientError(
+          `Failed to parse Plex JSON response: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    return {} as T;
+  }
+
+  async getIdentity(plexUrl: string, plexToken: string, signal?: AbortSignal): Promise<PlexIdentity> {
+    const payload = await this.requestJson<PlexMediaContainer<unknown>>(
+      plexUrl,
+      plexToken,
+      '/',
+      'GET',
+      signal,
+    );
+    const mc = payload.MediaContainer;
+    const machineIdentifier = mc?.machineIdentifier?.trim();
+    if (!machineIdentifier) {
+      throw new PlexClientError('Plex server response did not include machineIdentifier.');
+    }
+    return {
+      machineIdentifier,
+      friendlyName: mc?.friendlyName?.trim() || 'Plex Media Server',
+      version: mc?.version?.trim() || 'unknown',
+    };
+  }
+
+  async getMusicSections(
+    plexUrl: string,
+    plexToken: string,
+    signal?: AbortSignal,
+  ): Promise<PlexMusicSection[]> {
+    const payload = await this.requestJson<PlexMediaContainer<PlexDirectoryRaw>>(
+      plexUrl,
+      plexToken,
+      '/library/sections',
+      'GET',
+      signal,
+    );
+    const directories = payload.MediaContainer?.Directory ?? [];
+    return directories
+      .filter((dir) => dir.type === 'artist' && dir.key !== undefined)
+      .map((dir) => ({
+        key: String(dir.key),
+        title: String(dir.title ?? `Music (${dir.key})`),
+        type: String(dir.type ?? 'artist'),
+        uuid: dir.uuid ? String(dir.uuid) : undefined,
+      }));
+  }
+
+  async getSectionTracks(
+    plexUrl: string,
+    plexToken: string,
+    sectionId: string,
+    signal?: AbortSignal,
+  ): Promise<UpsertTrackInput[]> {
+    const collected: UpsertTrackInput[] = [];
+    let start = 0;
+
+    while (true) {
+      const query = `/library/sections/${encodeURIComponent(sectionId)}/all?type=10&X-Plex-Container-Start=${start}&X-Plex-Container-Size=${this.pageSize}`;
+      const payload = await this.requestJson<PlexMediaContainer<PlexTrackRaw>>(
+        plexUrl,
+        plexToken,
+        query,
+        'GET',
+        signal,
+      );
+
+      const mc = payload.MediaContainer;
+      const metadata = mc?.Metadata ?? [];
+      if (metadata.length === 0) {
+        break;
+      }
+
+      for (const item of metadata) {
+        if (item.ratingKey === undefined || !item.title) continue;
+        const albumArtist = String(item.grandparentTitle ?? item.originalTitle ?? 'Unknown Artist');
+        const artist = String(item.originalTitle || item.grandparentTitle || 'Unknown Artist');
+        const yearRaw = item.parentYear ?? item.year;
+        const yearNum = yearRaw !== undefined && yearRaw !== '' ? Number(yearRaw) : null;
+
+        collected.push({
+          ratingKey: String(item.ratingKey),
+          sectionId,
+          title: String(item.title),
+          artist,
+          albumArtist,
+          album: String(item.parentTitle ?? ''),
+          durationMs: Number(item.duration ?? 0) || 0,
+          trackNumber: item.index !== undefined ? Number(item.index) : null,
+          discNumber: item.parentIndex !== undefined ? Number(item.parentIndex) : null,
+          year: yearNum !== null && Number.isFinite(yearNum) ? yearNum : null,
+          thumb: item.thumb ? String(item.thumb) : item.parentThumb ? String(item.parentThumb) : null,
+        });
+      }
+
+      start += metadata.length;
+      const totalSize = mc?.totalSize !== undefined ? Number(mc.totalSize) : undefined;
+      if (totalSize !== undefined && start >= totalSize) {
+        break;
+      }
+      if (totalSize === undefined && metadata.length < this.pageSize) {
+        break;
+      }
+    }
+
+    return collected;
+  }
+
+  buildMetadataUri(machineIdentifier: string, ratingKeys: string[]): string {
+    if (!machineIdentifier.trim()) {
+      throw new PlexClientError('Plex machineIdentifier is required to build playlist URIs.');
+    }
+    if (ratingKeys.length === 0) {
+      throw new PlexClientError('At least one ratingKey is required to build a playlist URI.');
+    }
+    const keysParam = ratingKeys.map((k) => encodeURIComponent(k)).join(',');
+    return `server://${encodeURIComponent(machineIdentifier)}/com.plexapp.plugins.library/library/metadata/${keysParam}`;
+  }
+
+  async createPlaylist(
+    plexUrl: string,
+    plexToken: string,
+    title: string,
+    uri: string,
+    signal?: AbortSignal,
+  ): Promise<{ plexPlaylistId: string }> {
+    const query =
+      `/playlists?type=audio&smart=0` +
+      `&title=${encodeURIComponent(title)}` +
+      `&uri=${encodeURIComponent(uri)}`;
+    const payload = await this.requestJson<PlexMediaContainer<PlexPlaylistRaw>>(
+      plexUrl,
+      plexToken,
+      query,
+      'POST',
+      signal,
+    );
+    const created = payload.MediaContainer?.Metadata?.[0];
+    if (!created?.ratingKey) {
+      throw new PlexClientError('Plex did not return a playlist ratingKey when creating playlist.');
+    }
+    return { plexPlaylistId: String(created.ratingKey) };
+  }
+
+  async addItemsToPlaylist(
+    plexUrl: string,
+    plexToken: string,
+    plexPlaylistId: string,
+    uri: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const query = `/playlists/${encodeURIComponent(plexPlaylistId)}/items?uri=${encodeURIComponent(uri)}`;
+    await this.requestJson<unknown>(plexUrl, plexToken, query, 'PUT', signal);
+  }
+
+  async clearPlaylistItems(
+    plexUrl: string,
+    plexToken: string,
+    plexPlaylistId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const query = `/playlists/${encodeURIComponent(plexPlaylistId)}/items`;
+    await this.requestJson<unknown>(plexUrl, plexToken, query, 'DELETE', signal);
+  }
+
+  async renamePlaylist(
+    plexUrl: string,
+    plexToken: string,
+    plexPlaylistId: string,
+    title: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const query = `/playlists/${encodeURIComponent(plexPlaylistId)}?title=${encodeURIComponent(title)}`;
+    await this.requestJson<unknown>(plexUrl, plexToken, query, 'PUT', signal);
+  }
+
+  async fetchArtwork(
+    plexUrl: string,
+    plexToken: string,
+    thumbPath: string,
+    signal?: AbortSignal,
+  ): Promise<{ contentType: string; buffer: Buffer }> {
+    const baseUrl = this.requireConfig(plexUrl, plexToken);
+    if (!thumbPath.startsWith('/') || thumbPath.startsWith('//')) {
+      throw new PlexClientError('Invalid Plex artwork path.');
+    }
+    const url = `${baseUrl}${thumbPath}`;
+    const response = await this.fetchFn(url, {
+      method: 'GET',
+      headers: this.buildHeaders(plexToken, false),
+      signal,
+    });
+    if (!response.ok) {
+      throw new PlexClientError(`Plex artwork request failed with HTTP ${response.status}`, response.status);
+    }
+    const contentType = response.headers.get('content-type') || 'image/jpeg';
+    const arrayBuffer = await response.arrayBuffer();
+    return {
+      contentType,
+      buffer: Buffer.from(arrayBuffer),
+    };
+  }
+}

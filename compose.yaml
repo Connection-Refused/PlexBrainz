@@ -1,0 +1,23 @@
+services:
+  plexfm:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: plex-fm:latest
+    container_name: plex-fm
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    environment:
+      PORT: "3001"
+      HOST: "0.0.0.0"
+      DB_PATH: /app/data/plexfm.db
+      PLEX_URL: ${PLEX_URL:-}
+      PLEX_TOKEN: ${PLEX_TOKEN:-}
+      PLEX_SECTION_IDS: ${PLEX_SECTION_IDS:-}
+      LASTFM_API_KEY: ${LASTFM_API_KEY:-}
+      SYNC_INTERVAL_MINUTES: ${SYNC_INTERVAL_MINUTES:-60}
+    volumes:
+      - ./data:/app/data
+    security_opt:
+      - no-new-privileges:true
