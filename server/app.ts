@@ -70,6 +70,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     listenBrainzClient,
     {
       requestDelayMs: options.chainRequestDelayMs ?? 150,
+      logger: logBuffer,
     },
   );
   const playlistSync = new PlaylistSyncService(settingsRepo, playlistRepo, plexClient, {

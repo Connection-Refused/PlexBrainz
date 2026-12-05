@@ -1,6 +1,7 @@
 import type { TrackRepo } from '../db/trackRepo.js';
 import type { PlaylistRepo } from '../db/playlistRepo.js';
 import type { ListenBrainzClient } from './listenbrainzClient.js';
+import type { LogBuffer } from './logBuffer.js';
 import { buildCanonicalTrackKey } from './normalize.js';
 import type {
   ChainStepEvent,
@@ -16,6 +17,7 @@ export interface PlaylistChainOptions {
   requestDelayMs?: number;
   /** Max allowed playlist size */
   maxLimit?: number;
+  logger?: LogBuffer;
 }
 
 export interface GeneratePlaylistParams {
@@ -58,6 +60,7 @@ export class PlaylistChainService {
   private readonly similarLimit: number;
   private readonly requestDelayMs: number;
   private readonly maxLimit: number;
+  private readonly logger?: LogBuffer;
 
   constructor(
     private readonly trackRepo: TrackRepo,
@@ -68,6 +71,7 @@ export class PlaylistChainService {
     this.similarLimit = options.similarLimit ?? 100;
     this.requestDelayMs = options.requestDelayMs ?? 150;
     this.maxLimit = options.maxLimit ?? 200;
+    this.logger = options.logger;
   }
 
   /**
@@ -134,6 +138,11 @@ export class PlaylistChainService {
       message: `Started chain from "${seedTrack.title}" by ${seedTrack.artist}`,
     });
 
+    this.logger?.info(
+      'playlist-chain',
+      `Building "${playlistName}" (target ${targetLimit}) from "${seedTrack.title}" by ${seedTrack.artist} (mbid: ${seedTrack.mbid ?? 'none'})`,
+    );
+
     let currentSeed: LibraryTrack = seedTrack;
     let currentCount = 1;
     let hopsPerformed = 0;
@@ -155,6 +164,7 @@ export class PlaylistChainService {
 
         hopsPerformed += 1;
 
+        const hadExistingMbid = Boolean(currentSeed.mbid);
         let seedMbid = currentSeed.mbid;
         if (!seedMbid) {
           seedMbid = await this.listenBrainzClient.resolveRecordingMbid({
@@ -165,11 +175,19 @@ export class PlaylistChainService {
           if (seedMbid) {
             this.trackRepo.setMbid(currentSeed.ratingKey, seedMbid);
             currentSeed = { ...currentSeed, mbid: seedMbid };
+            this.logger?.info(
+              'playlist-chain',
+              `Resolved MBID ${seedMbid} for "${currentSeed.title}" by ${currentSeed.artist}`,
+            );
           }
         }
 
         if (!seedMbid) {
           stopReason = 'dead_end';
+          this.logger?.warn(
+            'playlist-chain',
+            `Hop #${hopsPerformed}: Could not resolve MusicBrainz Recording ID for "${currentSeed.title}" by ${currentSeed.artist}.`,
+          );
           params.onEvent?.({
             type: 'dead_end',
             playlistId,
@@ -189,11 +207,41 @@ export class PlaylistChainService {
           break;
         }
 
-        const similar = await this.listenBrainzClient.getSimilarTracks({
+        let similar = await this.listenBrainzClient.getSimilarTracks({
           mbid: seedMbid,
           limit: this.similarLimit,
           signal: params.signal,
         });
+
+        // If Plex's stored MBID had no ListenBrainz similarity data, try resolving via recording-search
+        if (similar.length === 0 && hadExistingMbid) {
+          this.logger?.info(
+            'playlist-chain',
+            `Hop #${hopsPerformed}: 0 similar tracks for stored MBID ${seedMbid}; trying ListenBrainz recording search for "${currentSeed.title}" by ${currentSeed.artist}...`,
+          );
+          const fallbackMbid = await this.listenBrainzClient.resolveRecordingMbid({
+            artist: currentSeed.artist,
+            track: currentSeed.title,
+            signal: params.signal,
+          });
+          if (fallbackMbid && fallbackMbid !== seedMbid) {
+            const fallbackSimilar = await this.listenBrainzClient.getSimilarTracks({
+              mbid: fallbackMbid,
+              limit: this.similarLimit,
+              signal: params.signal,
+            });
+            if (fallbackSimilar.length > 0) {
+              seedMbid = fallbackMbid;
+              this.trackRepo.setMbid(currentSeed.ratingKey, fallbackMbid);
+              currentSeed = { ...currentSeed, mbid: fallbackMbid };
+              similar = fallbackSimilar;
+              this.logger?.info(
+                'playlist-chain',
+                `Fallback MBID ${fallbackMbid} returned ${similar.length} similar tracks.`,
+              );
+            }
+          }
+        }
 
         let matchedNext: LibraryTrack | null = null;
         let matchedScore = 0;
@@ -255,6 +303,10 @@ export class PlaylistChainService {
 
         if (!matchedNext) {
           stopReason = 'dead_end';
+          this.logger?.warn(
+            'playlist-chain',
+            `Hop #${hopsPerformed}: Dead end after "${currentSeed.title}" by ${currentSeed.artist} (${similar.length} similar from ListenBrainz, ${hopChecked} checked, ${hopSkippedMissing} missing locally, ${hopSkippedDuplicate} duplicate).`,
+          );
           params.onEvent?.({
             type: 'dead_end',
             playlistId,
@@ -293,6 +345,11 @@ export class PlaylistChainService {
         const previousSeed = currentSeed;
         currentSeed = matchedNext;
 
+        this.logger?.info(
+          'playlist-chain',
+          `Hop #${hopsPerformed}: Added "${matchedNext.title}" by ${matchedNext.artist} (rank #${matchedRank}/${similar.length}, skipped ${hopSkippedMissing} missing, ${hopSkippedDuplicate} dup).`,
+        );
+
         params.onEvent?.({
           type: 'hop',
           playlistId,
@@ -319,6 +376,7 @@ export class PlaylistChainService {
           stopReason: 'error',
         });
         const message = err instanceof Error ? err.message : String(err);
+        this.logger?.error('playlist-chain', `Playlist build failed: ${message}`, err);
         params.onEvent?.({
           type: 'error',
           playlistId,
