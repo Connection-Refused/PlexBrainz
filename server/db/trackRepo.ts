@@ -246,6 +246,26 @@ export class TrackRepo {
     return row ? mapTrackRow(row) : null;
   }
 
+  getByRatingKeys(ratingKeys: string[]): Map<string, LibraryTrack> {
+    const result = new Map<string, LibraryTrack>();
+    const unique = Array.from(new Set(ratingKeys.filter(Boolean)));
+    if (unique.length === 0) return result;
+
+    const chunkSize = 500;
+    for (let i = 0; i < unique.length; i += chunkSize) {
+      const chunk = unique.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.database.db
+        .prepare(`SELECT * FROM tracks WHERE rating_key IN (${placeholders})`)
+        .all(...chunk) as unknown as TrackRow[];
+      for (const row of rows) {
+        const mapped = mapTrackRow(row);
+        result.set(mapped.ratingKey, mapped);
+      }
+    }
+    return result;
+  }
+
   setMbid(ratingKey: string, mbid: string | null): void {
     const normalized = mbid?.trim().toLowerCase() || null;
     this.database.db

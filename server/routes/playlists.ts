@@ -2,7 +2,8 @@ import { Router } from 'express';
 import type { TrackRepo } from '../db/trackRepo.js';
 import type { PlaylistRepo } from '../db/playlistRepo.js';
 import type { PlaylistChainService } from '../services/playlistChain.js';
-import type { PlaylistSyncService } from '../services/playlistSync.js';
+import { PlaylistSyncError, type PlaylistSyncService } from '../services/playlistSync.js';
+import { PlexClientError } from '../services/plexClient.js';
 import type { GeneratePlaylistRequest } from '../../shared/types.js';
 
 function parseIdParam(raw: unknown): number | null {
@@ -21,6 +22,46 @@ export function createPlaylistsRouter(deps: {
 
   router.get('/', (_req, res) => {
     res.json({ playlists: deps.playlistRepo.listPlaylists() });
+  });
+
+  router.get('/plex', async (_req, res) => {
+    try {
+      const playlists = await deps.playlistSync.listPlexPlaylists();
+      res.json({ playlists });
+    } catch (err) {
+      if (err instanceof PlaylistSyncError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (err instanceof PlexClientError) {
+        res.status(err.statusCode && err.statusCode >= 400 ? 502 : 502).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.post('/import', async (req, res) => {
+    const plexPlaylistId =
+      typeof req.body?.plexPlaylistId === 'string' ? req.body.plexPlaylistId.trim() : '';
+    if (!plexPlaylistId) {
+      res.status(400).json({ error: 'plexPlaylistId is required.' });
+      return;
+    }
+    try {
+      const result = await deps.playlistSync.importPlexPlaylist(plexPlaylistId);
+      res.status(201).json(result);
+    } catch (err) {
+      if (err instanceof PlaylistSyncError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (err instanceof PlexClientError) {
+        res.status(err.statusCode === 404 ? 404 : 502).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   router.get('/:id', (req, res) => {
@@ -243,6 +284,29 @@ export function createPlaylistsRouter(deps: {
           ? 400
           : 502;
       res.status(status).json({ error: message });
+    }
+  });
+
+  router.post('/:id/pull', async (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid playlist ID.' });
+      return;
+    }
+    const overwrite = Boolean(req.body?.overwrite);
+    try {
+      const result = await deps.playlistSync.pullPlexPlaylist(id, { overwrite });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof PlaylistSyncError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (err instanceof PlexClientError) {
+        res.status(err.statusCode === 404 ? 404 : 502).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 

@@ -156,6 +156,141 @@ export class PlaylistRepo {
     return row ? mapSummaryRow(row) : null;
   }
 
+  findByPlexPlaylistId(plexPlaylistId: string): PlaylistSummary | null {
+    const row = this.database.db
+      .prepare(
+        `${SUMMARY_SELECT}
+         WHERE p.plex_playlist_id = ?
+         GROUP BY p.id
+         ORDER BY p.id DESC
+         LIMIT 1`,
+      )
+      .get(plexPlaylistId) as PlaylistSummaryRow | undefined;
+    return row ? mapSummaryRow(row) : null;
+  }
+
+  createImportedPlaylist(input: {
+    name: string;
+    plexPlaylistId: string;
+    plexSyncedAt: string;
+    tracks: AppendPlaylistTrackInput[];
+  }): PlaylistDetail {
+    const now = new Date().toISOString();
+    const id = this.database.transaction(() => {
+      const result = this.database.db
+        .prepare(
+          `INSERT INTO playlists (
+             name, seed_rating_key, target_limit, status,
+             plex_playlist_id, plex_synced_at, created_at, updated_at
+           ) VALUES (?, NULL, ?, 'synced', ?, ?, ?, ?)`,
+        )
+        .run(
+          input.name.trim(),
+          input.tracks.length,
+          input.plexPlaylistId,
+          input.plexSyncedAt,
+          now,
+          now,
+        );
+
+      const playlistId = Number(result.lastInsertRowid);
+      const insertTrack = this.database.db.prepare(
+        `INSERT INTO playlist_tracks (
+           playlist_id, position, rating_key, title, artist, album,
+           duration_ms, thumb, match_score, source_seed_rating_key, candidate_rank
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      input.tracks.forEach((track, idx) => {
+        insertTrack.run(
+          playlistId,
+          idx,
+          track.ratingKey,
+          track.title,
+          track.artist,
+          track.album,
+          track.durationMs,
+          track.thumb,
+          track.matchScore,
+          track.sourceSeedRatingKey,
+          track.candidateRank,
+        );
+      });
+
+      return playlistId;
+    });
+
+    const created = this.getPlaylist(id);
+    if (!created) {
+      throw new Error('Failed to load newly imported playlist');
+    }
+    return created;
+  }
+
+  replacePlaylistFromPlex(
+    id: number,
+    input: {
+      name: string;
+      plexPlaylistId: string;
+      plexSyncedAt: string;
+      tracks: AppendPlaylistTrackInput[];
+    },
+  ): PlaylistDetail | null {
+    const existing = this.getPlaylistSummary(id);
+    if (!existing) return null;
+
+    const now = new Date().toISOString();
+    this.database.transaction(() => {
+      this.database.db.prepare('DELETE FROM playlist_tracks WHERE playlist_id = ?').run(id);
+
+      const insertTrack = this.database.db.prepare(
+        `INSERT INTO playlist_tracks (
+           playlist_id, position, rating_key, title, artist, album,
+           duration_ms, thumb, match_score, source_seed_rating_key, candidate_rank
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      input.tracks.forEach((track, idx) => {
+        insertTrack.run(
+          id,
+          idx,
+          track.ratingKey,
+          track.title,
+          track.artist,
+          track.album,
+          track.durationMs,
+          track.thumb,
+          track.matchScore,
+          track.sourceSeedRatingKey,
+          track.candidateRank,
+        );
+      });
+
+      this.database.db
+        .prepare(
+          `UPDATE playlists
+           SET name = ?,
+               target_limit = ?,
+               status = 'synced',
+               stop_reason = NULL,
+               plex_playlist_id = ?,
+               plex_synced_at = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.name.trim(),
+          input.tracks.length,
+          input.plexPlaylistId,
+          input.plexSyncedAt,
+          now,
+          id,
+        );
+    });
+
+    return this.getPlaylist(id);
+  }
+
   getPlaylist(id: number): PlaylistDetail | null {
     const summary = this.getPlaylistSummary(id);
     if (!summary) return null;

@@ -1,11 +1,30 @@
 import type { SettingsRepo } from '../db/settingsRepo.js';
-import type { PlaylistRepo } from '../db/playlistRepo.js';
-import { PlexClient, PlexClientError } from './plexClient.js';
-import type { PlaylistDetail } from '../../shared/types.js';
+import type { PlaylistRepo, AppendPlaylistTrackInput } from '../db/playlistRepo.js';
+import type { TrackRepo } from '../db/trackRepo.js';
+import { PlexClient, PlexClientError, type PlexPlaylistItemInfo } from './plexClient.js';
+import type {
+  ImportPlexPlaylistResult,
+  PlaylistDetail,
+  PlaylistSummary,
+  PlexAudioPlaylistSummary,
+} from '../../shared/types.js';
+
+export class PlaylistSyncError extends Error {
+  public readonly statusCode: number;
+  public readonly code?: string;
+
+  constructor(message: string, statusCode = 400, code?: string) {
+    super(message);
+    this.name = 'PlaylistSyncError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
 
 export interface PlaylistSyncOptions {
   /** Max ratingKeys sent per Plex API request URI (keeps URL query lengths safe) */
   chunkSize?: number;
+  trackRepo?: TrackRepo;
 }
 
 export interface PlaylistSyncResult {
@@ -26,6 +45,7 @@ function chunkArray<T>(items: T[], size: number): T[][] {
 
 export class PlaylistSyncService {
   private readonly chunkSize: number;
+  private readonly trackRepo?: TrackRepo;
 
   constructor(
     private readonly settingsRepo: SettingsRepo,
@@ -34,6 +54,198 @@ export class PlaylistSyncService {
     options: PlaylistSyncOptions = {},
   ) {
     this.chunkSize = Math.max(1, options.chunkSize ?? 50);
+    this.trackRepo = options.trackRepo;
+  }
+
+  private requirePlexConfig(): { plexUrl: string; plexToken: string; plexMachineId: string } {
+    const settings = this.settingsRepo.getSettings();
+    if (!settings.plexUrl || !settings.plexToken) {
+      throw new PlaylistSyncError(
+        'Configure Plex Server URL and Plex Token in Settings before syncing with Plex.',
+        400,
+      );
+    }
+    return {
+      plexUrl: settings.plexUrl,
+      plexToken: settings.plexToken,
+      plexMachineId: settings.plexMachineId,
+    };
+  }
+
+  private mapPlexItemsToTracks(items: PlexPlaylistItemInfo[]): {
+    tracks: AppendPlaylistTrackInput[];
+    matchedInCache: number;
+    unmatchedCount: number;
+  } {
+    const cachedByKey = this.trackRepo
+      ? this.trackRepo.getByRatingKeys(items.map((item) => item.ratingKey))
+      : new Map();
+
+    let matchedInCache = 0;
+    let unmatchedCount = 0;
+
+    const tracks: AppendPlaylistTrackInput[] = items.map((item) => {
+      const cached = cachedByKey.get(item.ratingKey);
+      if (cached) {
+        matchedInCache += 1;
+        return {
+          ratingKey: cached.ratingKey,
+          title: cached.title,
+          artist: cached.artist,
+          album: cached.album,
+          durationMs: cached.durationMs,
+          thumb: cached.thumb,
+          matchScore: null,
+          sourceSeedRatingKey: null,
+          candidateRank: null,
+        };
+      }
+      unmatchedCount += 1;
+      return {
+        ratingKey: item.ratingKey,
+        title: item.title,
+        artist: item.artist,
+        album: item.album,
+        durationMs: item.durationMs,
+        thumb: item.thumb,
+        matchScore: null,
+        sourceSeedRatingKey: null,
+        candidateRank: null,
+      };
+    });
+
+    return { tracks, matchedInCache, unmatchedCount };
+  }
+
+  async listPlexPlaylists(signal?: AbortSignal): Promise<PlexAudioPlaylistSummary[]> {
+    const { plexUrl, plexToken } = this.requirePlexConfig();
+    const plexPlaylists = await this.plexClient.listAudioPlaylists(plexUrl, plexToken, signal);
+
+    const localByPlexId = new Map<string, PlaylistSummary>();
+    for (const local of this.playlistRepo.listPlaylists()) {
+      if (local.plexPlaylistId) {
+        localByPlexId.set(local.plexPlaylistId, local);
+      }
+    }
+
+    return plexPlaylists.map((pl) => {
+      const linked = localByPlexId.get(pl.plexPlaylistId);
+      return {
+        ...pl,
+        localPlaylistId: linked ? linked.id : null,
+        localStatus: linked ? linked.status : null,
+      };
+    });
+  }
+
+  async importPlexPlaylist(
+    plexPlaylistId: string,
+    signal?: AbortSignal,
+  ): Promise<ImportPlexPlaylistResult> {
+    const existing = this.playlistRepo.findByPlexPlaylistId(plexPlaylistId);
+    if (existing) {
+      throw new PlaylistSyncError(
+        `Plex playlist "${existing.name}" is already imported as local playlist #${existing.id}.`,
+        409,
+        'ALREADY_IMPORTED',
+      );
+    }
+
+    const { plexUrl, plexToken } = this.requirePlexConfig();
+    const info = await this.plexClient.getPlaylistDetails(plexUrl, plexToken, plexPlaylistId, signal);
+    if (info.smart) {
+      throw new PlaylistSyncError(
+        'Smart playlists on Plex cannot be imported for manual editing.',
+        400,
+        'SMART_PLAYLIST',
+      );
+    }
+
+    const items = await this.plexClient.getPlaylistItems(plexUrl, plexToken, plexPlaylistId, signal);
+    const { tracks, matchedInCache, unmatchedCount } = this.mapPlexItemsToTracks(items);
+
+    const syncedAt = new Date().toISOString();
+    const playlist = this.playlistRepo.createImportedPlaylist({
+      name: info.title,
+      plexPlaylistId: info.plexPlaylistId,
+      plexSyncedAt: syncedAt,
+      tracks,
+    });
+
+    return {
+      playlist,
+      totalTracks: tracks.length,
+      matchedInCache,
+      unmatchedCount,
+    };
+  }
+
+  async pullPlexPlaylist(
+    playlistId: number,
+    options: { overwrite?: boolean; signal?: AbortSignal } = {},
+  ): Promise<ImportPlexPlaylistResult> {
+    const existing = this.playlistRepo.getPlaylist(playlistId);
+    if (!existing) {
+      throw new PlaylistSyncError(`Playlist #${playlistId} not found.`, 404);
+    }
+    if (!existing.plexPlaylistId) {
+      throw new PlaylistSyncError('This playlist is not linked to a Plex playlist.', 400);
+    }
+    if (existing.status === 'modified' && !options.overwrite) {
+      throw new PlaylistSyncError(
+        'This playlist has unsynced local changes. Confirm overwrite to refresh from Plex.',
+        409,
+        'LOCAL_CHANGES_CONFLICT',
+      );
+    }
+
+    const { plexUrl, plexToken } = this.requirePlexConfig();
+
+    let info;
+    let items;
+    try {
+      info = await this.plexClient.getPlaylistDetails(
+        plexUrl,
+        plexToken,
+        existing.plexPlaylistId,
+        options.signal,
+      );
+      items = await this.plexClient.getPlaylistItems(
+        plexUrl,
+        plexToken,
+        existing.plexPlaylistId,
+        options.signal,
+      );
+    } catch (err) {
+      if (err instanceof PlexClientError && err.statusCode === 404) {
+        throw new PlaylistSyncError(
+          'Linked playlist was not found on Plex (it may have been deleted).',
+          404,
+          'PLEX_NOT_FOUND',
+        );
+      }
+      throw err;
+    }
+
+    const { tracks, matchedInCache, unmatchedCount } = this.mapPlexItemsToTracks(items);
+    const syncedAt = new Date().toISOString();
+    const updated = this.playlistRepo.replacePlaylistFromPlex(playlistId, {
+      name: info.title,
+      plexPlaylistId: existing.plexPlaylistId,
+      plexSyncedAt: syncedAt,
+      tracks,
+    });
+
+    if (!updated) {
+      throw new PlaylistSyncError('Failed to reload playlist after refreshing from Plex.', 500);
+    }
+
+    return {
+      playlist: updated,
+      totalTracks: tracks.length,
+      matchedInCache,
+      unmatchedCount,
+    };
   }
 
   /**

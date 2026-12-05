@@ -9,6 +9,7 @@ import type {
   UpdateSettingsPayload,
 } from '../../shared/types';
 import {
+  ApiError,
   addTrackToPlaylistApi,
   deletePlaylistApi,
   fetchAppVersion,
@@ -17,6 +18,8 @@ import {
   fetchPlaylists,
   fetchSettings,
   generatePlaylistStream,
+  importPlexPlaylistApi,
+  pullPlexPlaylistApi,
   removeTrackFromPlaylistApi,
   renamePlaylistApi,
   reorderPlaylistTracksApi,
@@ -27,6 +30,7 @@ import {
 import { ChainProgress } from './components/ChainProgress';
 import { Header } from './components/Header';
 import { AlertIcon, CheckCircleIcon } from './components/Icons';
+import { ImportPlexPlaylistDialog } from './components/ImportPlexPlaylistDialog';
 import { LiveAnnouncer } from './components/LiveAnnouncer';
 import { PlaylistEditor } from './components/PlaylistEditor';
 import { PlaylistSidebar } from './components/PlaylistSidebar';
@@ -48,8 +52,10 @@ export function App() {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [syncingLibrary, setSyncingLibrary] = useState(false);
   const [syncingPlaylist, setSyncingPlaylist] = useState(false);
+  const [pullingPlaylist, setPullingPlaylist] = useState(false);
 
   const [building, setBuilding] = useState(false);
   const [buildTarget, setBuildTarget] = useState(20);
@@ -303,6 +309,51 @@ export function App() {
     }
   };
 
+  const handleImportPlexPlaylist = async (plexPlaylistId: string) => {
+    setBanner(null);
+    const result = await importPlexPlaylistApi(plexPlaylistId);
+    await refreshSidebarLists(result.playlist);
+    const note =
+      result.unmatchedCount > 0
+        ? ` (${result.matchedInCache} matched in local cache, ${result.unmatchedCount} imported from Plex metadata).`
+        : '.';
+    announceSuccess(
+      `Imported "${result.playlist.name}" (${result.totalTracks} tracks)${note}`,
+    );
+  };
+
+  const handlePullPlexPlaylist = async () => {
+    if (!activePlaylist) return;
+    setPullingPlaylist(true);
+    setBanner(null);
+    try {
+      let result;
+      try {
+        result = await pullPlexPlaylistApi(activePlaylist.id, false);
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'LOCAL_CHANGES_CONFLICT') {
+          const confirmed = window.confirm(
+            `"${activePlaylist.name}" has unsynced local changes. Refreshing from Plex will overwrite your local edits. Continue?`,
+          );
+          if (!confirmed) {
+            return;
+          }
+          result = await pullPlexPlaylistApi(activePlaylist.id, true);
+        } else {
+          throw err;
+        }
+      }
+      await refreshSidebarLists(result.playlist);
+      announceSuccess(
+        `Refreshed "${result.playlist.name}" from Plex (${result.totalTracks} tracks).`,
+      );
+    } catch (err) {
+      announceError(err instanceof Error ? err.message : 'Failed to refresh playlist from Plex.');
+    } finally {
+      setPullingPlaylist(false);
+    }
+  };
+
   return (
     <div className="app-shell">
       <a href="#main-content" className="skip-link visually-hidden">
@@ -327,6 +378,7 @@ export function App() {
             setActivePlaylist(null);
             setBanner(null);
           }}
+          onImportFromPlex={() => setImportOpen(true)}
           onDeletePlaylist={(pl) => void handleDeletePlaylist(pl)}
         />
 
@@ -380,11 +432,13 @@ export function App() {
             <PlaylistEditor
               playlist={activePlaylist}
               syncingToPlex={syncingPlaylist}
+              pullingFromPlex={pullingPlaylist}
               onRename={handleRenamePlaylist}
               onMoveTrack={handleMoveTrack}
               onRemoveTrack={handleRemoveTrack}
               onAddTrack={handleAddTrack}
               onSyncToPlex={handleSyncPlaylistToPlex}
+              onPullFromPlex={handlePullPlexPlaylist}
               onNewChain={() => {
                 setActivePlaylist(null);
                 setBanner(null);
@@ -449,6 +503,13 @@ export function App() {
       />
 
       <LogsDialog open={logsOpen} onClose={() => setLogsOpen(false)} />
+
+      <ImportPlexPlaylistDialog
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        onImport={handleImportPlexPlaylist}
+        onOpenExisting={(localId) => void handleSelectPlaylist(localId)}
+      />
 
       <LiveAnnouncer
         politeMessage={politeAnnouncement}

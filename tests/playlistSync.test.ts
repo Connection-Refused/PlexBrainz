@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { loadEnvDefaults } from '../server/config.js';
 import { AppDatabase } from '../server/db/database.js';
 import { SettingsRepo } from '../server/db/settingsRepo.js';
+import { TrackRepo } from '../server/db/trackRepo.js';
 import { PlaylistRepo } from '../server/db/playlistRepo.js';
 import { PlexClient } from '../server/services/plexClient.js';
-import { PlaylistSyncService } from '../server/services/playlistSync.js';
+import { PlaylistSyncError, PlaylistSyncService } from '../server/services/playlistSync.js';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -221,6 +222,190 @@ describe('Plex Playlist Sync Service', () => {
       assert.equal(recreated.createdNew, true);
       assert.equal(recreated.plexPlaylistId, 'pl-recreated');
       assert.deepEqual(calls, ['DELETE /playlists/pl-old/items', 'POST /playlists']);
+    } finally {
+      database.close();
+    }
+  });
+
+  it('lists, imports, and pulls existing Plex audio playlists with local cache matching and conflict checks', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const env = loadEnvDefaults({
+        PLEX_URL: 'http://plex.local:32400',
+        PLEX_TOKEN: 'plex-token-xyz',
+      });
+      const settingsRepo = new SettingsRepo(database, env);
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+
+      // Seed one cached track in SQLite; another track in the Plex playlist will be uncached
+      trackRepo.syncLibrarySnapshot([
+        {
+          ratingKey: '101',
+          sectionId: '1',
+          title: 'Cached Title',
+          artist: 'Cached Artist',
+          albumArtist: 'Cached Artist',
+          album: 'Cached Album',
+          durationMs: 210_000,
+          trackNumber: 1,
+          discNumber: 1,
+          year: 2020,
+          thumb: '/library/metadata/101/thumb/1',
+          mbid: null,
+          artistMbid: null,
+          genres: [],
+          styles: [],
+          moods: [],
+        },
+      ]);
+
+      let plexPlaylistTitle = 'Roadtrip Mix';
+      let plexPlaylistTracks = [
+        {
+          ratingKey: '101',
+          title: 'Plex Title 101',
+          grandparentTitle: 'Plex Artist 101',
+          parentTitle: 'Plex Album 101',
+          duration: 210_000,
+          thumb: '/thumb/101',
+        },
+        {
+          ratingKey: '999',
+          title: 'Uncached Track',
+          grandparentTitle: 'Remote Artist',
+          parentTitle: 'Remote Album',
+          duration: 185_000,
+          thumb: '/thumb/999',
+        },
+      ];
+
+      const mockFetch: typeof fetch = async (input) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString());
+
+        if (url.pathname === '/playlists') {
+          return jsonResponse({
+            MediaContainer: {
+              Metadata: [
+                {
+                  ratingKey: 'pl-10',
+                  title: plexPlaylistTitle,
+                  playlistType: 'audio',
+                  smart: 0,
+                  leafCount: plexPlaylistTracks.length,
+                  duration: 395_000,
+                  updatedAt: 1700000000,
+                },
+                {
+                  ratingKey: 'pl-smart',
+                  title: 'Recently Added Smart',
+                  playlistType: 'audio',
+                  smart: 1,
+                  leafCount: 50,
+                  duration: 900_000,
+                },
+              ],
+            },
+          });
+        }
+
+        if (url.pathname === '/playlists/pl-10') {
+          return jsonResponse({
+            MediaContainer: {
+              Metadata: [
+                {
+                  ratingKey: 'pl-10',
+                  title: plexPlaylistTitle,
+                  playlistType: 'audio',
+                  smart: 0,
+                  leafCount: plexPlaylistTracks.length,
+                },
+              ],
+            },
+          });
+        }
+
+        if (url.pathname === '/playlists/pl-smart') {
+          return jsonResponse({
+            MediaContainer: {
+              Metadata: [
+                {
+                  ratingKey: 'pl-smart',
+                  title: 'Recently Added Smart',
+                  playlistType: 'audio',
+                  smart: 1,
+                  leafCount: 50,
+                },
+              ],
+            },
+          });
+        }
+
+        if (url.pathname === '/playlists/pl-10/items') {
+          return jsonResponse({
+            MediaContainer: {
+              totalSize: plexPlaylistTracks.length,
+              Metadata: plexPlaylistTracks,
+            },
+          });
+        }
+
+        return new Response('Not Found', { status: 404 });
+      };
+
+      const syncService = new PlaylistSyncService(
+        settingsRepo,
+        playlistRepo,
+        new PlexClient({ fetchFn: mockFetch }),
+        { trackRepo },
+      );
+
+      // 1. List Plex playlists
+      const listed = await syncService.listPlexPlaylists();
+      assert.equal(listed.length, 2);
+      assert.equal(listed[0]?.plexPlaylistId, 'pl-10');
+      assert.equal(listed[0]?.localPlaylistId, null);
+      assert.equal(listed[1]?.smart, true);
+
+      // 2. Reject smart playlist import
+      await assert.rejects(
+        () => syncService.importPlexPlaylist('pl-smart'),
+        (err: unknown) => err instanceof PlaylistSyncError && err.statusCode === 400,
+      );
+
+      // 3. Import regular playlist
+      const imported = await syncService.importPlexPlaylist('pl-10');
+      assert.equal(imported.totalTracks, 2);
+      assert.equal(imported.matchedInCache, 1);
+      assert.equal(imported.unmatchedCount, 1);
+      assert.equal(imported.playlist.status, 'synced');
+      assert.equal(imported.playlist.plexPlaylistId, 'pl-10');
+      assert.equal(imported.playlist.seedRatingKey, null);
+      assert.equal(imported.playlist.tracks[0]?.title, 'Cached Title');
+      assert.equal(imported.playlist.tracks[1]?.title, 'Uncached Track');
+
+      // 4. Reject duplicate import
+      await assert.rejects(
+        () => syncService.importPlexPlaylist('pl-10'),
+        (err: unknown) => err instanceof PlaylistSyncError && err.statusCode === 409,
+      );
+
+      // 5. Modify locally, then pull -> 409 conflict without overwrite, succeeds with overwrite
+      playlistRepo.updatePlaylist(imported.playlist.id, { name: 'Local Rename' });
+      await assert.rejects(
+        () => syncService.pullPlexPlaylist(imported.playlist.id, { overwrite: false }),
+        (err: unknown) =>
+          err instanceof PlaylistSyncError &&
+          err.statusCode === 409 &&
+          err.code === 'LOCAL_CHANGES_CONFLICT',
+      );
+
+      plexPlaylistTitle = 'Roadtrip Mix v2';
+      plexPlaylistTracks = [plexPlaylistTracks[0]!];
+      const pulled = await syncService.pullPlexPlaylist(imported.playlist.id, { overwrite: true });
+      assert.equal(pulled.playlist.name, 'Roadtrip Mix v2');
+      assert.equal(pulled.playlist.status, 'synced');
+      assert.equal(pulled.playlist.tracks.length, 1);
     } finally {
       database.close();
     }

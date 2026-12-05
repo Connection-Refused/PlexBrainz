@@ -215,6 +215,12 @@ body {
   gap: 0.5rem;
 }
 
+.sidebar-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
 .sidebar-title {
   margin: 0;
   font-size: 0.85rem;
@@ -962,6 +968,64 @@ dialog.plex-dialog::backdrop {
   padding: 1rem 1.5rem;
   border-block-start: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
+}
+
+/* Import Plex Playlist Dialog */
+.import-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.import-toolbar input[type='search'] {
+  flex: 1 1 auto;
+}
+
+.import-playlist-list {
+  list-style: none;
+  margin: 0.85rem 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.import-playlist-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+}
+
+.import-playlist-info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.import-playlist-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  font-size: 0.95rem;
+}
+
+.import-playlist-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.2rem;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+
+.import-playlist-actions {
+  flex-shrink: 0;
 }
 
 /* Footer */

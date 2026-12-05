@@ -104,6 +104,54 @@ describe('PlexBrainz HTTP API Integration', () => {
           plexPlaylistSyncCalls.push(`${method} ${url.pathname}`);
           return jsonResponse({});
         }
+        if (method === 'GET' && url.pathname === '/playlists') {
+          return jsonResponse({
+            MediaContainer: {
+              Metadata: [
+                {
+                  ratingKey: 'plex-existing-42',
+                  title: 'Late Night Synth',
+                  playlistType: 'audio',
+                  smart: 0,
+                  leafCount: 2,
+                  duration: 500_000,
+                },
+              ],
+            },
+          });
+        }
+        if (method === 'GET' && url.pathname === '/playlists/plex-existing-42') {
+          return jsonResponse({
+            MediaContainer: {
+              Metadata: [
+                {
+                  ratingKey: 'plex-existing-42',
+                  title: 'Late Night Synth',
+                  playlistType: 'audio',
+                  smart: 0,
+                  leafCount: 2,
+                },
+              ],
+            },
+          });
+        }
+        if (method === 'GET' && url.pathname === '/playlists/plex-existing-42/items') {
+          return jsonResponse({
+            MediaContainer: {
+              totalSize: 2,
+              Metadata: [
+                { ratingKey: '10', title: 'Midnight City', grandparentTitle: 'M83', duration: 244000 },
+                { ratingKey: '20', title: 'Nightcall', grandparentTitle: 'Kavinsky', duration: 256000 },
+              ],
+            },
+          });
+        }
+        if (
+          (method === 'PUT' || method === 'DELETE') &&
+          url.pathname.startsWith('/playlists/plex-existing-42')
+        ) {
+          return jsonResponse({});
+        }
       }
 
       // Mock ListenBrainz Labs API
@@ -320,5 +368,73 @@ describe('PlexBrainz HTTP API Integration', () => {
     assert.equal(plexSyncBody.tracksSynced, 4);
     assert.equal(plexSyncBody.playlist.status, 'synced');
     assert.equal(plexPlaylistSyncCalls.length, 2);
+
+    // 10. Discover, import, edit, sync back in place, and pull an existing Plex playlist
+    const plexListRes = await fetch(`${baseUrl}/api/playlists/plex`);
+    assert.equal(plexListRes.status, 200);
+    const plexListBody = (await plexListRes.json()) as {
+      playlists: Array<{ plexPlaylistId: string; title: string; localPlaylistId: number | null }>;
+    };
+    assert.equal(plexListBody.playlists.length, 1);
+    assert.equal(plexListBody.playlists[0]?.plexPlaylistId, 'plex-existing-42');
+    assert.equal(plexListBody.playlists[0]?.localPlaylistId, null);
+
+    const importRes = await fetch(`${baseUrl}/api/playlists/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plexPlaylistId: 'plex-existing-42' }),
+    });
+    assert.equal(importRes.status, 201);
+    const importBody = (await importRes.json()) as {
+      playlist: PlaylistDetail;
+      totalTracks: number;
+      matchedInCache: number;
+    };
+    assert.equal(importBody.totalTracks, 2);
+    assert.equal(importBody.matchedInCache, 2);
+    assert.equal(importBody.playlist.plexPlaylistId, 'plex-existing-42');
+    assert.equal(importBody.playlist.status, 'synced');
+
+    const importedId = importBody.playlist.id;
+
+    // Add a track to the imported playlist -> status becomes modified
+    const addToImportedRes = await fetch(`${baseUrl}/api/playlists/${importedId}/tracks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ratingKey: '30' }),
+    });
+    assert.equal(addToImportedRes.status, 201);
+    const modifiedImported = ((await addToImportedRes.json()) as { playlist: PlaylistDetail }).playlist;
+    assert.equal(modifiedImported.status, 'modified');
+
+    // Pulling without overwrite returns 409 conflict
+    const pullConflictRes = await fetch(`${baseUrl}/api/playlists/${importedId}/pull`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ overwrite: false }),
+    });
+    assert.equal(pullConflictRes.status, 409);
+
+    // Syncing back to Plex updates in place
+    const syncImportedRes = await fetch(`${baseUrl}/api/playlists/${importedId}/sync`, {
+      method: 'POST',
+    });
+    assert.equal(syncImportedRes.status, 200);
+    const syncedImported = (await syncImportedRes.json()) as {
+      playlist: PlaylistDetail;
+      createdNew: boolean;
+    };
+    assert.equal(syncedImported.createdNew, false);
+    assert.equal(syncedImported.playlist.status, 'synced');
+
+    // Pulling when synced succeeds cleanly
+    const pullOkRes = await fetch(`${baseUrl}/api/playlists/${importedId}/pull`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(pullOkRes.status, 200);
+    const pulledBody = (await pullOkRes.json()) as { playlist: PlaylistDetail };
+    assert.equal(pulledBody.playlist.tracks.length, 2);
   });
 });
