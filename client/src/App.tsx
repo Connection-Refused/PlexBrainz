@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  AppVersionInfo,
   ChainStepEvent,
   LibraryStatus,
   PlaylistDetail,
@@ -10,6 +11,7 @@ import type {
 import {
   addTrackToPlaylistApi,
   deletePlaylistApi,
+  fetchAppVersion,
   fetchLibraryStatus,
   fetchPlaylistDetail,
   fetchPlaylists,
@@ -30,6 +32,7 @@ import { PlaylistEditor } from './components/PlaylistEditor';
 import { PlaylistSidebar } from './components/PlaylistSidebar';
 import { SeedSearch } from './components/SeedSearch';
 import { SettingsDialog } from './components/SettingsDialog';
+import { LogsDialog } from './components/LogsDialog';
 
 interface FeedbackBanner {
   kind: 'success' | 'error';
@@ -39,10 +42,12 @@ interface FeedbackBanner {
 export function App() {
   const [settings, setSettings] = useState<PublicSettings | null>(null);
   const [libraryStatus, setLibraryStatus] = useState<LibraryStatus | null>(null);
+  const [versionInfo, setVersionInfo] = useState<AppVersionInfo | null>(null);
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
   const [activePlaylist, setActivePlaylist] = useState<PlaylistDetail | null>(null);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [logsOpen, setLogsOpen] = useState(false);
   const [syncingLibrary, setSyncingLibrary] = useState(false);
   const [syncingPlaylist, setSyncingPlaylist] = useState(false);
 
@@ -77,14 +82,18 @@ export function App() {
 
   const refreshInitialData = useCallback(async () => {
     try {
-      const [loadedSettings, loadedStatus, loadedPlaylists] = await Promise.all([
+      const [loadedSettings, loadedStatus, loadedPlaylists, loadedVersion] = await Promise.all([
         fetchSettings(),
         fetchLibraryStatus(),
         fetchPlaylists(),
+        fetchAppVersion().catch(() => null),
       ]);
       setSettings(loadedSettings);
       setLibraryStatus(loadedStatus);
       setPlaylists(loadedPlaylists);
+      if (loadedVersion) {
+        setVersionInfo(loadedVersion);
+      }
     } catch (err) {
       announceError(err instanceof Error ? err.message : 'Failed to load PlexBrainz state.');
     }
@@ -304,6 +313,7 @@ export function App() {
         libraryStatus={libraryStatus}
         syncing={syncingLibrary}
         onSyncNow={() => void handleSyncLibrary()}
+        onOpenLogs={() => setLogsOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         onGoHome={() => setActivePlaylist(null)}
       />
@@ -394,7 +404,36 @@ export function App() {
       </div>
 
       <footer className="app-footer">
-        <span>PlexBrainz · Local SQLite music cache &amp; ListenBrainz sequential playlist chaining</span>
+        <span className="footer-version">
+          {versionInfo ? (
+            <>
+              <span>v{versionInfo.currentVersion}</span>
+              <span aria-hidden="true">·</span>
+              {versionInfo.updateAvailable && versionInfo.latestVersion ? (
+                versionInfo.releaseUrl ? (
+                  <a
+                    className="footer-update-link"
+                    href={versionInfo.releaseUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Update available (v{versionInfo.latestVersion})
+                  </a>
+                ) : (
+                  <span className="footer-update-link">
+                    Update available (v{versionInfo.latestVersion})
+                  </span>
+                )
+              ) : versionInfo.latestVersion ? (
+                <span className="footer-up-to-date">Up to date</span>
+              ) : (
+                <span>Update check unavailable</span>
+              )}
+            </>
+          ) : (
+            <span>Checking version…</span>
+          )}
+        </span>
         <span>
           {libraryStatus?.syncIntervalMinutes
             ? `Auto-sync every ${libraryStatus.syncIntervalMinutes} min`
@@ -408,6 +447,8 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveSettings}
       />
+
+      <LogsDialog open={logsOpen} onClose={() => setLogsOpen(false)} />
 
       <LiveAnnouncer
         politeMessage={politeAnnouncement}

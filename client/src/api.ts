@@ -1,8 +1,10 @@
 import type {
+  AppVersionInfo,
   ChainStepEvent,
   GeneratePlaylistRequest,
   LibraryStatus,
   LibraryTrack,
+  LogEntry,
   PlaylistDetail,
   PlaylistSummary,
   PlexMusicSection,
@@ -59,6 +61,22 @@ export async function fetchLibraryStatus(): Promise<LibraryStatus> {
   const res = await fetch('/api/library/status');
   const data = await parseJsonResponse<{ status: LibraryStatus }>(res);
   return data.status;
+}
+
+export async function fetchAppVersion(): Promise<AppVersionInfo> {
+  const res = await fetch('/api/version');
+  return parseJsonResponse<AppVersionInfo>(res);
+}
+
+export async function fetchLogs(limit = 200): Promise<LogEntry[]> {
+  const res = await fetch(`/api/logs?limit=${limit}`);
+  const data = await parseJsonResponse<{ logs: LogEntry[] }>(res);
+  return data.logs;
+}
+
+export async function clearLogs(): Promise<void> {
+  const res = await fetch('/api/logs', { method: 'DELETE' });
+  await parseJsonResponse<{ cleared: boolean }>(res);
 }
 
 export async function syncLibraryNow(): Promise<{ run: SyncRunRecord; status: LibraryStatus }> {

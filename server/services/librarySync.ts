@@ -1,6 +1,7 @@
 import type { SettingsRepo } from '../db/settingsRepo.js';
 import type { TrackRepo, UpsertTrackInput } from '../db/trackRepo.js';
 import type { PlexClient } from './plexClient.js';
+import type { LogBuffer } from './logBuffer.js';
 import type { LibraryStatus, SyncRunRecord } from '../../shared/types.js';
 
 export interface LibrarySyncOptions {
@@ -8,6 +9,7 @@ export interface LibrarySyncOptions {
   setIntervalFn?: typeof setInterval;
   clearIntervalFn?: typeof clearInterval;
   onSyncError?: (error: Error) => void;
+  logger?: LogBuffer;
 }
 
 export class LibrarySyncService {
@@ -17,6 +19,7 @@ export class LibrarySyncService {
   private readonly setIntervalFn: typeof setInterval;
   private readonly clearIntervalFn: typeof clearInterval;
   private readonly onSyncError?: (error: Error) => void;
+  private readonly logger?: LogBuffer;
 
   constructor(
     private readonly settingsRepo: SettingsRepo,
@@ -27,6 +30,7 @@ export class LibrarySyncService {
     this.setIntervalFn = options.setIntervalFn ?? setInterval;
     this.clearIntervalFn = options.clearIntervalFn ?? clearInterval;
     this.onSyncError = options.onSyncError;
+    this.logger = options.logger;
   }
 
   isSyncing(): boolean {
@@ -116,6 +120,7 @@ export class LibrarySyncService {
 
     const startedAt = new Date().toISOString();
     const runId = this.trackRepo.startSyncRun(settings.plexSectionIds, startedAt);
+    this.logger?.info('library-sync', 'Starting Plex library sync...');
 
     try {
       const identity = await this.plexClient.getIdentity(
@@ -148,17 +153,26 @@ export class LibrarySyncService {
 
       const allTracks: UpsertTrackInput[] = [];
       for (const section of targetSections) {
+        this.logger?.info('library-sync', `Fetching tracks from section "${section.title}" (ID ${section.key})...`);
         const sectionTracks = await this.plexClient.getSectionTracks(
           settings.plexUrl,
           settings.plexToken,
           section.key,
           signal,
         );
+        this.logger?.info(
+          'library-sync',
+          `Fetched ${sectionTracks.length.toLocaleString()} tracks from "${section.title}"`,
+        );
         for (const track of sectionTracks) {
           allTracks.push(track);
         }
       }
 
+      this.logger?.info(
+        'library-sync',
+        `Writing ${allTracks.length.toLocaleString()} tracks to SQLite cache...`,
+      );
       const syncedAt = new Date().toISOString();
       const { upserted, removed } = this.trackRepo.syncLibrarySnapshot(allTracks, syncedAt);
 
@@ -170,6 +184,11 @@ export class LibrarySyncService {
         finishedAt: syncedAt,
       });
 
+      this.logger?.info(
+        'library-sync',
+        `Sync completed: ${upserted.toLocaleString()} tracks cached, ${removed.toLocaleString()} stale removed.`,
+      );
+
       const completed = this.trackRepo.getLastSyncRun();
       if (!completed) {
         throw new Error('Failed to retrieve sync run record after sync');
@@ -177,6 +196,7 @@ export class LibrarySyncService {
       return completed;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      this.logger?.error('library-sync', `Library sync failed: ${message}`, err);
       this.trackRepo.completeSyncRun(runId, {
         status: 'error',
         errorMessage: message,

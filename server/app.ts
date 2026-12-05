@@ -11,9 +11,12 @@ import { ListenBrainzClient } from './services/listenbrainzClient.js';
 import { LibrarySyncService } from './services/librarySync.js';
 import { PlaylistChainService } from './services/playlistChain.js';
 import { PlaylistSyncService } from './services/playlistSync.js';
+import { VersionCheckService } from './services/versionCheck.js';
+import { LogBuffer } from './services/logBuffer.js';
 import { createSettingsRouter } from './routes/settings.js';
 import { createLibraryRouter } from './routes/library.js';
 import { createPlaylistsRouter } from './routes/playlists.js';
+import { createLogsRouter } from './routes/logs.js';
 
 export interface CreateAppOptions {
   envDefaults?: Partial<EnvDefaults>;
@@ -36,6 +39,7 @@ export interface AppInstance {
   librarySync: LibrarySyncService;
   playlistChain: PlaylistChainService;
   playlistSync: PlaylistSyncService;
+  logBuffer: LogBuffer;
   close: () => void;
 }
 
@@ -53,9 +57,11 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
 
   const plexClient = new PlexClient({ fetchFn: options.fetchFn });
   const listenBrainzClient = new ListenBrainzClient({ fetchFn: options.fetchFn });
+  const logBuffer = new LogBuffer();
   const librarySync = new LibrarySyncService(settingsRepo, trackRepo, plexClient, {
+    logger: logBuffer,
     onSyncError: (err) => {
-      console.error('[PlexBrainz] Scheduled library sync failed:', err.message);
+      logBuffer.error('scheduler', `Scheduled library sync failed: ${err.message}`, err);
     },
   });
   const playlistChain = new PlaylistChainService(
@@ -69,6 +75,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const playlistSync = new PlaylistSyncService(settingsRepo, playlistRepo, plexClient, {
     chunkSize: options.playlistSyncChunkSize ?? 50,
   });
+  const versionCheck = new VersionCheckService({ fetchFn: options.fetchFn });
 
   if (options.startScheduler) {
     librarySync.configureScheduler();
@@ -86,6 +93,11 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'plexbrainz' });
+  });
+
+  app.get('/api/version', async (_req, res) => {
+    const info = await versionCheck.getVersionInfo();
+    res.json(info);
   });
 
   app.use(
@@ -117,6 +129,10 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     }),
   );
 
+  app.use('/api/logs', createLogsRouter({ logBuffer }));
+
+  logBuffer.info('server', `PlexBrainz v${versionCheck.getCurrentVersion()} initialized.`);
+
   // Unknown API routes return clean JSON 404
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
@@ -136,8 +152,9 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   }
 
   // Centralized Express error handler
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     const message = err instanceof Error ? err.message : 'Internal server error';
+    logBuffer.error('http', `${req.method} ${req.path} failed: ${message}`, err);
     const status =
       typeof err === 'object' && err !== null && 'status' in err && typeof err.status === 'number'
         ? err.status
@@ -158,6 +175,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     librarySync,
     playlistChain,
     playlistSync,
+    logBuffer,
     close: () => {
       librarySync.stopScheduler();
       database.close();

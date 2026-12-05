@@ -136,3 +136,23 @@ export interface PlexTestResult {
   sections?: PlexMusicSection[];
   error?: string;
 }
+
+export interface AppVersionInfo {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string | null;
+  checkedAt: string;
+  error?: string;
+}
+
+export type LogLevel = 'info' | 'warn' | 'error';
+
+export interface LogEntry {
+  id: number;
+  timestamp: string;
+  level: LogLevel;
+  source: string;
+  message: string;
+  detail?: string;
+}

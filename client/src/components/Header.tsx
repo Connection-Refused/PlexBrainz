@@ -1,10 +1,11 @@
 import type { LibraryStatus } from '../../../shared/types';
-import { PlexLogoIcon, SettingsIcon, SyncIcon } from './Icons';
+import { PlexLogoIcon, SettingsIcon, SyncIcon, TerminalIcon } from './Icons';
 
 interface HeaderProps {
   libraryStatus: LibraryStatus | null;
   syncing: boolean;
   onSyncNow: () => void;
+  onOpenLogs: () => void;
   onOpenSettings: () => void;
   onGoHome: () => void;
 }
@@ -25,6 +26,7 @@ export function Header({
   libraryStatus,
   syncing,
   onSyncNow,
+  onOpenLogs,
   onOpenSettings,
   onGoHome,
 }: HeaderProps) {
@@ -64,6 +66,11 @@ export function Header({
         >
           <SyncIcon className={syncing ? 'spin' : undefined} size={16} />
           <span>{syncing ? 'Syncing Library…' : 'Sync Now'}</span>
+        </button>
+
+        <button type="button" className="btn" onClick={onOpenLogs}>
+          <TerminalIcon size={16} />
+          <span>Logs</span>
         </button>
 
         <button type="button" className="btn" onClick={onOpenSettings}>
