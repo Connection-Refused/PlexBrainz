@@ -50,12 +50,6 @@ CREATE INDEX IF NOT EXISTS idx_tracks_album_loose
 CREATE INDEX IF NOT EXISTS idx_tracks_section
   ON tracks(section_id);
 
-CREATE INDEX IF NOT EXISTS idx_tracks_mbid
-  ON tracks(mbid);
-
-CREATE INDEX IF NOT EXISTS idx_tracks_artist_mbid
-  ON tracks(artist_mbid);
-
 CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
   title,
   artist,
@@ -150,11 +144,9 @@ export class AppDatabase {
     const existing = new Set(columns.map((col) => col.name));
     if (!existing.has('mbid')) {
       this.db.exec('ALTER TABLE tracks ADD COLUMN mbid TEXT;');
-      this.db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_mbid ON tracks(mbid);');
     }
     if (!existing.has('artist_mbid')) {
       this.db.exec('ALTER TABLE tracks ADD COLUMN artist_mbid TEXT;');
-      this.db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_artist_mbid ON tracks(artist_mbid);');
     }
     if (!existing.has('genres')) {
       this.db.exec("ALTER TABLE tracks ADD COLUMN genres TEXT NOT NULL DEFAULT '[]';");
@@ -165,6 +157,8 @@ export class AppDatabase {
     if (!existing.has('moods')) {
       this.db.exec("ALTER TABLE tracks ADD COLUMN moods TEXT NOT NULL DEFAULT '[]';");
     }
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_mbid ON tracks(mbid);');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_artist_mbid ON tracks(artist_mbid);');
   }
 
   transaction<T>(fn: () => T): T {

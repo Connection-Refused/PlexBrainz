@@ -1,5 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { loadEnvDefaults } from '../server/config.js';
 import { AppDatabase } from '../server/db/database.js';
 import { SettingsRepo } from '../server/db/settingsRepo.js';
@@ -320,6 +324,60 @@ describe('SQLite Library Caching & Sync Scheduler', () => {
       assert.equal(trackRepo.getStats().totalTracks, largeTrackCount);
     } finally {
       database.close();
+    }
+  });
+
+  it('migrates an existing tracks table missing artist_mbid and tag columns before creating indexes', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plexbrainz-migrate-'));
+    const dbPath = path.join(tmpDir, 'legacy.db');
+    try {
+      const legacyDb = new DatabaseSync(dbPath);
+      legacyDb.exec(`
+        CREATE TABLE tracks (
+          rating_key TEXT PRIMARY KEY,
+          section_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          artist TEXT NOT NULL,
+          album_artist TEXT NOT NULL,
+          album TEXT NOT NULL,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          track_number INTEGER,
+          disc_number INTEGER,
+          year INTEGER,
+          thumb TEXT,
+          mbid TEXT,
+          norm_artist TEXT NOT NULL,
+          norm_album_artist TEXT NOT NULL,
+          norm_title TEXT NOT NULL,
+          loose_artist TEXT NOT NULL,
+          loose_album_artist TEXT NOT NULL,
+          loose_title TEXT NOT NULL,
+          synced_at TEXT NOT NULL
+        );
+      `);
+      legacyDb.close();
+
+      const migrated = new AppDatabase(dbPath);
+      try {
+        const cols = migrated.db
+          .prepare('PRAGMA table_info(tracks)')
+          .all() as Array<{ name: string }>;
+        const colNames = new Set(cols.map((c) => c.name));
+        for (const col of ['mbid', 'artist_mbid', 'genres', 'styles', 'moods']) {
+          assert.ok(colNames.has(col), `expected column ${col} to exist after migration`);
+        }
+
+        const indexes = migrated.db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'tracks'")
+          .all() as Array<{ name: string }>;
+        const indexNames = new Set(indexes.map((i) => i.name));
+        assert.ok(indexNames.has('idx_tracks_mbid'));
+        assert.ok(indexNames.has('idx_tracks_artist_mbid'));
+      } finally {
+        migrated.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });
