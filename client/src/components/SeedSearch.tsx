@@ -248,7 +248,7 @@ export function SeedSearch({
 
         <section className="panel">
           <h2 id="chain-config-heading" className="panel-heading">
-            2. Configure Sequential Chain
+            2. Configure Playlist
           </h2>
 
           <form
@@ -370,7 +370,7 @@ export function SeedSearch({
 
             <button type="submit" className="btn btn-primary" disabled={building}>
               <SparkChainIcon size={17} />
-              <span>{building ? 'Building Playlist…' : 'Build Sequential Playlist'}</span>
+              <span>{building ? 'Building Playlist…' : 'Build Playlist'}</span>
             </button>
           </form>
         </section>

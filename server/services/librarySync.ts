@@ -154,7 +154,9 @@ export class LibrarySyncService {
           section.key,
           signal,
         );
-        allTracks.push(...sectionTracks);
+        for (const track of sectionTracks) {
+          allTracks.push(track);
+        }
       }
 
       const syncedAt = new Date().toISOString();

@@ -244,4 +244,56 @@ describe('SQLite Library Caching & Sync Scheduler', () => {
       database.close();
     }
   });
+
+  it('syncs large libraries (>150k tracks) without exceeding call stack size', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const env = loadEnvDefaults({
+        PLEX_URL: 'http://plex.local:32400',
+        PLEX_TOKEN: 'secret-plex-token',
+      });
+      const settingsRepo = new SettingsRepo(database, env);
+      const trackRepo = new TrackRepo(database);
+
+      const largeTrackCount = 150_000;
+      const largeSectionTracks = Array.from({ length: largeTrackCount }, (_, i) => ({
+        ratingKey: String(i + 1),
+        sectionId: '2',
+        title: `Track ${i + 1}`,
+        artist: `Artist ${i % 500}`,
+        albumArtist: `Artist ${i % 500}`,
+        album: `Album ${i % 1000}`,
+        durationMs: 200_000,
+        trackNumber: (i % 12) + 1,
+        discNumber: 1,
+        year: 2020,
+        thumb: null,
+        mbid: null,
+      }));
+
+      const fakePlexClient = {
+        async getIdentity() {
+          return {
+            machineIdentifier: 'machine-large-test',
+            friendlyName: 'Large Plex',
+            version: '1.41.0',
+          };
+        },
+        async getMusicSections() {
+          return [{ key: '2', title: 'Music', type: 'artist' }];
+        },
+        async getSectionTracks() {
+          return largeSectionTracks;
+        },
+      } as unknown as PlexClient;
+
+      const syncService = new LibrarySyncService(settingsRepo, trackRepo, fakePlexClient);
+      const run = await syncService.syncNow();
+      assert.equal(run.status, 'success');
+      assert.equal(run.tracksSynced, largeTrackCount);
+      assert.equal(trackRepo.getStats().totalTracks, largeTrackCount);
+    } finally {
+      database.close();
+    }
+  });
 });
