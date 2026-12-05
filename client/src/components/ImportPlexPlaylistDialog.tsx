@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { PlexAudioPlaylistSummary } from '../../../shared/types';
+import type {
+  BulkImportPlexPlaylistsResult,
+  PlexAudioPlaylistSummary,
+} from '../../../shared/types';
 import { fetchPlexPlaylists, formatDuration } from '../api';
 import { AlertIcon, CheckCircleIcon, CloseIcon, DownloadCloudIcon, SyncIcon } from './Icons';
 
@@ -7,6 +10,7 @@ interface ImportPlexPlaylistDialogProps {
   open: boolean;
   onClose: () => void;
   onImport: (plexPlaylistId: string) => Promise<void>;
+  onImportBatch: (plexPlaylistIds: string[]) => Promise<BulkImportPlexPlaylistsResult>;
   onOpenExisting: (localPlaylistId: number) => void;
 }
 
@@ -14,13 +18,16 @@ export function ImportPlexPlaylistDialog({
   open,
   onClose,
   onImport,
+  onImportBatch,
   onOpenExisting,
 }: ImportPlexPlaylistDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [playlists, setPlaylists] = useState<PlexAudioPlaylistSummary[]>([]);
   const [filter, setFilter] = useState('');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
   const [importingId, setImportingId] = useState<string | null>(null);
+  const [bulkImporting, setBulkImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadPlaylists = useCallback(async () => {
@@ -29,6 +36,11 @@ export function ImportPlexPlaylistDialog({
     try {
       const list = await fetchPlexPlaylists();
       setPlaylists(list);
+      // Prune selections that are no longer importable
+      const importableIds = new Set(
+        list.filter((p) => !p.smart && p.localPlaylistId === null).map((p) => p.plexPlaylistId),
+      );
+      setSelectedIds((prev) => new Set(Array.from(prev).filter((id) => importableIds.has(id))));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to fetch Plex playlists.');
     } finally {
@@ -44,11 +56,14 @@ export function ImportPlexPlaylistDialog({
         dialog.showModal();
       }
       setFilter('');
+      setSelectedIds(new Set());
       void loadPlaylists();
     } else if (dialog.open) {
       dialog.close();
     }
   }, [open, loadPlaylists]);
+
+  const busy = importingId !== null || bulkImporting;
 
   const handleImportClick = async (plexPlaylistId: string) => {
     setImportingId(plexPlaylistId);
@@ -63,10 +78,65 @@ export function ImportPlexPlaylistDialog({
     }
   };
 
+  const handleBulkImportClick = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    setBulkImporting(true);
+    setError(null);
+    try {
+      const result = await onImportBatch(ids);
+      if (result.failed.length === 0) {
+        onClose();
+        return;
+      }
+      setError(
+        `Imported ${result.imported.length} playlist(s), ${result.failed.length} failed: ${result.failed[0]?.error ?? ''}`,
+      );
+      await loadPlaylists();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Bulk import failed.');
+    } finally {
+      setBulkImporting(false);
+    }
+  };
+
   const needle = filter.trim().toLowerCase();
   const visible = needle
     ? playlists.filter((pl) => pl.title.toLowerCase().includes(needle))
     : playlists;
+
+  const visibleImportable = visible.filter((pl) => !pl.smart && pl.localPlaylistId === null);
+  const allVisibleSelected =
+    visibleImportable.length > 0 &&
+    visibleImportable.every((pl) => selectedIds.has(pl.plexPlaylistId));
+
+  const toggleSelect = (plexPlaylistId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(plexPlaylistId)) {
+        next.delete(plexPlaylistId);
+      } else {
+        next.add(plexPlaylistId);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const pl of visibleImportable) {
+          next.delete(pl.plexPlaylistId);
+        }
+      } else {
+        for (const pl of visibleImportable) {
+          next.add(pl.plexPlaylistId);
+        }
+      }
+      return next;
+    });
+  };
 
   return (
     <dialog
@@ -75,7 +145,7 @@ export function ImportPlexPlaylistDialog({
       aria-labelledby="import-plex-dialog-title"
       onCancel={(e) => {
         e.preventDefault();
-        onClose();
+        if (!busy) onClose();
       }}
     >
       <div className="dialog-inner">
@@ -85,6 +155,7 @@ export function ImportPlexPlaylistDialog({
             type="button"
             className="btn btn-ghost btn-icon"
             aria-label="Close import dialog"
+            disabled={busy}
             onClick={onClose}
           >
             <CloseIcon size={18} />
@@ -93,8 +164,8 @@ export function ImportPlexPlaylistDialog({
 
         <div className="dialog-body">
           <p className="field-hint" style={{ marginTop: 0 }}>
-            Browse audio playlists on your Plex Media Server and import them into PlexBrainz for
-            editing and in-place syncing.
+            Select one or more audio playlists on your Plex Media Server to import into PlexBrainz
+            for editing and in-place syncing.
           </p>
 
           <div className="import-toolbar">
@@ -108,11 +179,21 @@ export function ImportPlexPlaylistDialog({
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
             />
+            {visibleImportable.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={toggleSelectAllVisible}
+                disabled={busy}
+              >
+                {allVisibleSelected ? 'Clear' : `Select All (${visibleImportable.length})`}
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-sm"
               onClick={() => void loadPlaylists()}
-              disabled={loading || importingId !== null}
+              disabled={loading || busy}
             >
               <SyncIcon className={loading ? 'spin' : undefined} size={14} />
               <span>Refresh</span>
@@ -143,10 +224,27 @@ export function ImportPlexPlaylistDialog({
               {visible.map((pl) => {
                 const isImporting = importingId === pl.plexPlaylistId;
                 const isLinked = pl.localPlaylistId !== null;
+                const importable = !pl.smart && !isLinked;
+                const isSelected = selectedIds.has(pl.plexPlaylistId);
+                const checkboxId = `import-select-${pl.plexPlaylistId}`;
                 return (
-                  <li key={pl.plexPlaylistId} className="import-playlist-item">
+                  <li
+                    key={pl.plexPlaylistId}
+                    className={`import-playlist-item${isSelected ? ' is-selected' : ''}`}
+                  >
+                    <div className="import-playlist-select">
+                      <input
+                        id={checkboxId}
+                        type="checkbox"
+                        checked={isSelected}
+                        disabled={!importable || busy}
+                        aria-label={`Select ${pl.title}`}
+                        onChange={() => toggleSelect(pl.plexPlaylistId)}
+                      />
+                    </div>
+
                     <div className="import-playlist-info">
-                      <div className="import-playlist-title">
+                      <label htmlFor={importable ? checkboxId : undefined} className="import-playlist-title">
                         <strong>{pl.title}</strong>
                         {pl.smart && <span className="badge">Smart</span>}
                         {isLinked && (
@@ -157,7 +255,7 @@ export function ImportPlexPlaylistDialog({
                             </span>
                           </span>
                         )}
-                      </div>
+                      </label>
                       <div className="import-playlist-meta">
                         <span>
                           {pl.trackCount} {pl.trackCount === 1 ? 'track' : 'tracks'}
@@ -182,6 +280,7 @@ export function ImportPlexPlaylistDialog({
                         <button
                           type="button"
                           className="btn btn-sm"
+                          disabled={busy}
                           onClick={() => {
                             onOpenExisting(pl.localPlaylistId!);
                             onClose();
@@ -192,8 +291,8 @@ export function ImportPlexPlaylistDialog({
                       ) : (
                         <button
                           type="button"
-                          className="btn btn-primary btn-sm"
-                          disabled={pl.smart || importingId !== null}
+                          className="btn btn-sm"
+                          disabled={pl.smart || busy}
                           title={
                             pl.smart
                               ? 'Smart playlists cannot be manually edited or synced'
@@ -214,9 +313,24 @@ export function ImportPlexPlaylistDialog({
         </div>
 
         <div className="dialog-footer">
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="btn" disabled={busy} onClick={onClose}>
             Close
           </button>
+          {selectedIds.size > 0 && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy}
+              onClick={() => void handleBulkImportClick()}
+            >
+              <DownloadCloudIcon size={15} />
+              <span>
+                {bulkImporting
+                  ? `Importing ${selectedIds.size}…`
+                  : `Import Selected (${selectedIds.size})`}
+              </span>
+            </button>
+          )}
         </div>
       </div>
     </dialog>

@@ -179,3 +179,19 @@ export interface ImportPlexPlaylistResult {
   matchedInCache: number;
   unmatchedCount: number;
 }
+
+export interface BulkImportPlexPlaylistItemResult {
+  plexPlaylistId: string;
+  ok: boolean;
+  playlist?: PlaylistDetail;
+  totalTracks?: number;
+  matchedInCache?: number;
+  unmatchedCount?: number;
+  error?: string;
+}
+
+export interface BulkImportPlexPlaylistsResult {
+  imported: ImportPlexPlaylistResult[];
+  failed: Array<{ plexPlaylistId: string; error: string }>;
+  results: BulkImportPlexPlaylistItemResult[];
+}

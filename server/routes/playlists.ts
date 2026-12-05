@@ -64,6 +64,34 @@ export function createPlaylistsRouter(deps: {
     }
   });
 
+  router.post('/import-batch', async (req, res) => {
+    const rawIds = req.body?.plexPlaylistIds;
+    if (!Array.isArray(rawIds) || !rawIds.every((id) => typeof id === 'string')) {
+      res.status(400).json({ error: 'plexPlaylistIds must be an array of playlist ID strings.' });
+      return;
+    }
+    const plexPlaylistIds = rawIds.map((id) => id.trim()).filter(Boolean);
+    if (plexPlaylistIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one Plex playlist to import.' });
+      return;
+    }
+    try {
+      const result = await deps.playlistSync.importPlexPlaylists(plexPlaylistIds);
+      const status = result.imported.length > 0 ? 201 : 400;
+      res.status(status).json(result);
+    } catch (err) {
+      if (err instanceof PlaylistSyncError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (err instanceof PlexClientError) {
+        res.status(502).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   router.get('/:id', (req, res) => {
     const id = parseIdParam(req.params.id);
     if (!id) {

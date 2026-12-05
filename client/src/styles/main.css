@@ -1001,6 +1001,23 @@ dialog.plex-dialog::backdrop {
   background-color: var(--bg-elevated);
 }
 
+.import-playlist-item.is-selected {
+  border-color: var(--accent-primary);
+}
+
+.import-playlist-select {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.import-playlist-select input[type='checkbox'] {
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--accent-primary);
+  cursor: pointer;
+}
+
 .import-playlist-info {
   min-width: 0;
   flex: 1 1 auto;

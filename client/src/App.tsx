@@ -19,6 +19,7 @@ import {
   fetchSettings,
   generatePlaylistStream,
   importPlexPlaylistApi,
+  importPlexPlaylistsBatchApi,
   pullPlexPlaylistApi,
   removeTrackFromPlaylistApi,
   renamePlaylistApi,
@@ -331,6 +332,26 @@ export function App() {
     );
   };
 
+  const handleImportPlexPlaylistsBatch = async (plexPlaylistIds: string[]) => {
+    setBanner(null);
+    const result = await importPlexPlaylistsBatchApi(plexPlaylistIds);
+    const updatedList = await fetchPlaylists();
+    setPlaylists(updatedList);
+    const firstImported = result.imported[0]?.playlist;
+    if (firstImported) {
+      setActivePlaylist(firstImported);
+    }
+    if (result.imported.length > 0) {
+      const totalTracks = result.imported.reduce((sum, item) => sum + item.totalTracks, 0);
+      const suffix =
+        result.failed.length > 0 ? ` (${result.failed.length} failed).` : '.';
+      announceSuccess(
+        `Imported ${result.imported.length} ${result.imported.length === 1 ? 'playlist' : 'playlists'} from Plex (${totalTracks} total tracks)${suffix}`,
+      );
+    }
+    return result;
+  };
+
   const handlePullPlexPlaylist = async () => {
     if (!activePlaylist) return;
     setPullingPlaylist(true);
@@ -517,6 +538,7 @@ export function App() {
         open={importOpen}
         onClose={() => setImportOpen(false)}
         onImport={handleImportPlexPlaylist}
+        onImportBatch={handleImportPlexPlaylistsBatch}
         onOpenExisting={(localId) => void handleSelectPlaylist(localId)}
       />
 

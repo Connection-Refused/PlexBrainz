@@ -3,6 +3,8 @@ import type { PlaylistRepo, AppendPlaylistTrackInput } from '../db/playlistRepo.
 import type { TrackRepo } from '../db/trackRepo.js';
 import { PlexClient, PlexClientError, type PlexPlaylistItemInfo } from './plexClient.js';
 import type {
+  BulkImportPlexPlaylistItemResult,
+  BulkImportPlexPlaylistsResult,
   ImportPlexPlaylistResult,
   PlaylistDetail,
   PlaylistSummary,
@@ -178,6 +180,48 @@ export class PlaylistSyncService {
       matchedInCache,
       unmatchedCount,
     };
+  }
+
+  async importPlexPlaylists(
+    plexPlaylistIds: string[],
+    signal?: AbortSignal,
+  ): Promise<BulkImportPlexPlaylistsResult> {
+    this.requirePlexConfig();
+    const uniqueIds = Array.from(
+      new Set(plexPlaylistIds.map((id) => id.trim()).filter(Boolean)),
+    );
+    if (uniqueIds.length === 0) {
+      throw new PlaylistSyncError('Select at least one Plex playlist to import.', 400);
+    }
+
+    const imported: ImportPlexPlaylistResult[] = [];
+    const failed: Array<{ plexPlaylistId: string; error: string }> = [];
+    const results: BulkImportPlexPlaylistItemResult[] = [];
+
+    for (const plexPlaylistId of uniqueIds) {
+      try {
+        const res = await this.importPlexPlaylist(plexPlaylistId, signal);
+        imported.push(res);
+        results.push({
+          plexPlaylistId,
+          ok: true,
+          playlist: res.playlist,
+          totalTracks: res.totalTracks,
+          matchedInCache: res.matchedInCache,
+          unmatchedCount: res.unmatchedCount,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        failed.push({ plexPlaylistId, error: message });
+        results.push({
+          plexPlaylistId,
+          ok: false,
+          error: message,
+        });
+      }
+    }
+
+    return { imported, failed, results };
   }
 
   async pullPlexPlaylist(

@@ -1,5 +1,6 @@
 import type {
   AppVersionInfo,
+  BulkImportPlexPlaylistsResult,
   ChainStepEvent,
   GeneratePlaylistRequest,
   ImportPlexPlaylistResult,
@@ -215,6 +216,17 @@ export async function importPlexPlaylistApi(
     body: JSON.stringify({ plexPlaylistId }),
   });
   return parseJsonResponse<ImportPlexPlaylistResult>(res);
+}
+
+export async function importPlexPlaylistsBatchApi(
+  plexPlaylistIds: string[],
+): Promise<BulkImportPlexPlaylistsResult> {
+  const res = await fetch('/api/playlists/import-batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ plexPlaylistIds }),
+  });
+  return parseJsonResponse<BulkImportPlexPlaylistsResult>(res);
 }
 
 export async function pullPlexPlaylistApi(

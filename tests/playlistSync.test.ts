@@ -479,4 +479,73 @@ describe('Plex Playlist Sync Service', () => {
       database.close();
     }
   });
+
+  it('bulk imports multiple Plex playlists and reports per-item failures without aborting the batch', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const env = loadEnvDefaults({
+        PLEX_URL: 'http://plex.local:32400',
+        PLEX_TOKEN: 'plex-token-xyz',
+      });
+      const settingsRepo = new SettingsRepo(database, env);
+      const playlistRepo = new PlaylistRepo(database);
+
+      const mockFetch: typeof fetch = async (input) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString());
+        if (url.pathname === '/playlists/pl-a') {
+          return jsonResponse({
+            MediaContainer: {
+              Metadata: [{ ratingKey: 'pl-a', title: 'Alpha Mix', playlistType: 'audio', smart: 0 }],
+            },
+          });
+        }
+        if (url.pathname === '/playlists/pl-a/items') {
+          return jsonResponse({
+            MediaContainer: {
+              totalSize: 1,
+              Metadata: [{ ratingKey: '1', title: 'Track 1', grandparentTitle: 'Artist 1' }],
+            },
+          });
+        }
+        if (url.pathname === '/playlists/pl-smart') {
+          return jsonResponse({
+            MediaContainer: {
+              Metadata: [{ ratingKey: 'pl-smart', title: 'Smart Mix', playlistType: 'audio', smart: 1 }],
+            },
+          });
+        }
+        if (url.pathname === '/playlists/pl-b') {
+          return jsonResponse({
+            MediaContainer: {
+              Metadata: [{ ratingKey: 'pl-b', title: 'Beta Mix', playlistType: 'audio', smart: 0 }],
+            },
+          });
+        }
+        if (url.pathname === '/playlists/pl-b/items') {
+          return jsonResponse({
+            MediaContainer: {
+              totalSize: 1,
+              Metadata: [{ ratingKey: '2', title: 'Track 2', grandparentTitle: 'Artist 2' }],
+            },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      };
+
+      const syncService = new PlaylistSyncService(
+        settingsRepo,
+        playlistRepo,
+        new PlexClient({ fetchFn: mockFetch }),
+      );
+
+      const batch = await syncService.importPlexPlaylists(['pl-a', 'pl-smart', 'pl-b', 'pl-a']);
+      assert.equal(batch.imported.length, 2);
+      assert.equal(batch.failed.length, 1);
+      assert.equal(batch.failed[0]?.plexPlaylistId, 'pl-smart');
+      assert.equal(batch.imported[0]?.playlist.name, 'Alpha Mix');
+      assert.equal(batch.imported[1]?.playlist.name, 'Beta Mix');
+    } finally {
+      database.close();
+    }
+  });
 });
