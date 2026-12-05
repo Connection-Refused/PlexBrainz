@@ -1,14 +1,15 @@
-# Plex.FM
+# PlexBrainz
 
-**Plex.FM** is a self-hosted music playlist builder for [Plex Media Server](https://www.plex.tv/) that builds cohesive playlists using a **sequential Last.fm chaining algorithm** against a local SQLite mirror of your Plex music library.
+**PlexBrainz** is a self-hosted music playlist builder for [Plex Media Server](https://www.plex.tv/) that builds cohesive playlists using a **sequential ListenBrainz chaining algorithm** against a local SQLite mirror of your Plex music library.
 
 ## How It Works
 
-1. **Local SQLite Plex Library Cache**: Plex.FM caches your Plex music library (`GET /library/sections` and `GET /library/sections/{id}/all?type=10`) in a local SQLite database (`node:sqlite` + FTS5 full-text search) on a configurable automatic schedule or on demand via **Sync Now**. This minimizes calls to your Plex server and makes seed searching and track matching instant.
-2. **Sequential Last.fm Chaining**:
+1. **Local SQLite Plex Library Cache**: PlexBrainz caches your Plex music library (`GET /library/sections` and `GET /library/sections/{id}/all?type=10&includeGuids=1`) in a local SQLite database (`node:sqlite` + FTS5 full-text search) on a configurable automatic schedule or on demand via **Sync Now**. When Plex has MusicBrainz Recording IDs (`mbid://`) in its track GUIDs, they are cached automatically.
+2. **Sequential ListenBrainz Chaining**:
    - Pick any seed track from your cached Plex library and set your target track limit.
-   - Plex.FM calls Last.fm's `track.getSimilar` (`autocorrect=1`, `format=json`) for the current seed track.
-   - It walks down the ordered list of similar songs until it finds one that exists in your local Plex library database (handling diacritics, punctuation, leading `"The "`, and remaster/deluxe edition tags cleanly) and is not already in the playlist.
+   - If the seed track does not yet have a cached MusicBrainz Recording MBID, PlexBrainz resolves it via ListenBrainz Labs (`POST /recording-search/json`) and caches the MBID locally in SQLite.
+   - PlexBrainz calls ListenBrainz Labs `similar-recordings` (`POST /similar-recordings/json`) for the current seed track's MBID.
+   - It walks down the ordered list of similar recordings until it finds one that exists in your local Plex library database (matching by MBID first, then falling back to normalized artist/title matching that handles diacritics, punctuation, leading `"The "`, and remaster/deluxe edition tags cleanly) and is not already in the playlist.
    - That newly added track becomes the **next seed track**, repeating sequentially until your playlist reaches the target limit or no further local matches exist.
 3. **Local Drafts & One-Click Plex Sync**:
    - Playlists are stored locally in SQLite while chaining and editing (rename, reorder, add, or remove tracks).
@@ -18,7 +19,7 @@
 
 - **Node.js 22.13+** (tested on Node.js 26; uses built-in `node:sqlite` and `node:test` — no native C++ compiler or Python required).
 - A **Plex Media Server** URL and `X-Plex-Token`.
-- A free **[Last.fm API key](https://www.last.fm/api/account/create)**.
+- **No external API key required** — ListenBrainz Labs similarity and recording lookup endpoints are free and unauthenticated.
 
 ## Quick Start
 
@@ -42,11 +43,10 @@ Environment variables:
 | :--- | :--- | :--- |
 | `PORT` | `3001` | Backend HTTP port |
 | `HOST` | `127.0.0.1` | Bind interface |
-| `DB_PATH` | `./data/plexfm.db` | Local SQLite database path |
+| `DB_PATH` | `./data/plexbrainz.db` | Local SQLite database path |
 | `PLEX_URL` | `http://127.0.0.1:32400` | Plex Media Server base URL |
 | `PLEX_TOKEN` | _(empty)_ | Your `X-Plex-Token` |
 | `PLEX_SECTION_IDS` | _(empty = all music libraries)_ | Comma-separated Plex music section IDs |
-| `LASTFM_API_KEY` | _(empty)_ | Last.fm API key |
 | `SYNC_INTERVAL_MINUTES` | `60` | Background library sync interval (`0` disables auto-sync) |
 
 ### 3. Run in Development
@@ -57,7 +57,7 @@ Starts the Express backend (`http://127.0.0.1:3001`) and Vite React dev server (
 npm run dev
 ```
 
-Open `http://localhost:5173`, click **Settings** to configure Plex & Last.fm (and test your Plex connection), click **Sync Now** to cache your Plex music library, and build your first playlist!
+Open `http://localhost:5173`, click **Settings** to configure Plex (and test your Plex connection), click **Sync Now** to cache your Plex music library, and build your first playlist!
 
 ### 4. Production Build & Run
 
@@ -70,26 +70,25 @@ The production server serves both the API and the compiled frontend bundle from 
 
 ### 5. Docker Deployment
 
-Plex.FM includes a multi-stage [Dockerfile](Dockerfile) and [compose.yaml](compose.yaml) that run as the non-root `node` user (`UID 1000`) and persist the SQLite database in `/app/data`. Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images are published to GitHub Container Registry on every release.
+PlexBrainz includes a multi-stage [Dockerfile](Dockerfile) and [compose.yaml](compose.yaml) that run as the non-root `node` user (`UID 1000`) and persist the SQLite database in `/app/data`. Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images are published to GitHub Container Registry on every release.
 
 Save the following as `compose.yaml` and run `docker compose up -d`:
 
 ```yaml
 services:
-  plexfm:
-    image: ghcr.io/connection-refused/plex.fm:latest
-    container_name: plex-fm
+  plexbrainz:
+    image: ghcr.io/connection-refused/plexbrainz:latest
+    container_name: plexbrainz
     restart: unless-stopped
     ports:
       - "3001:3001"
     environment:
       PORT: "3001"
       HOST: "0.0.0.0"
-      DB_PATH: /app/data/plexfm.db
+      DB_PATH: /app/data/plexbrainz.db
       PLEX_URL: http://192.168.1.10:32400
       PLEX_TOKEN: your_plex_token
       PLEX_SECTION_IDS: ""
-      LASTFM_API_KEY: your_lastfm_api_key
       SYNC_INTERVAL_MINUTES: "60"
     volumes:
       - ./data:/app/data
@@ -100,19 +99,18 @@ services:
 Or pull and run directly with Docker:
 
 ```bash
-docker pull ghcr.io/connection-refused/plex.fm:latest
+docker pull ghcr.io/connection-refused/plexbrainz:latest
 docker run -d \
-  --name plex-fm \
+  --name plexbrainz \
   --restart unless-stopped \
   -p 3001:3001 \
   -v ./data:/app/data \
   -e PLEX_URL="http://192.168.1.10:32400" \
   -e PLEX_TOKEN="your_plex_token" \
-  -e LASTFM_API_KEY="your_lastfm_api_key" \
-  ghcr.io/connection-refused/plex.fm:latest
+  ghcr.io/connection-refused/plexbrainz:latest
 ```
 
-> **Note on bind mounts & security**: Ensure the host `./data` directory is writable by `UID 1000` (`node`). Because the container binds to `0.0.0.0:3001` and Plex.FM does not include built-in user authentication, keep it on a trusted LAN/VPN or behind an authenticated reverse proxy rather than exposing port `3001` directly to the internet.
+> **Note on bind mounts & security**: Ensure the host `./data` directory is writable by `UID 1000` (`node`). Because the container binds to `0.0.0.0:3001` and PlexBrainz does not include built-in user authentication, keep it on a trusted LAN/VPN or behind an authenticated reverse proxy rather than exposing port `3001` directly to the internet.
 
 ## Verification Commands
 
@@ -120,7 +118,7 @@ docker run -d \
 # Typecheck server, client, and tests
 npm run typecheck
 
-# Run unit & integration test suite (node:test with mocked Plex & Last.fm HTTP)
+# Run unit & integration test suite (node:test with mocked Plex & ListenBrainz HTTP)
 npm test
 
 # Build production server and client bundles
@@ -144,9 +142,9 @@ npm run build
 │   ├── services/
 │   │   ├── normalize.ts         # Track & artist normalization & canonical dedup keys
 │   │   ├── plexClient.ts        # Plex REST API client (sections, tracks, art, playlists)
-│   │   ├── lastfmClient.ts      # Last.fm track.getSimilar client + retry handling
+│   │   ├── listenbrainzClient.ts # ListenBrainz Labs MBID lookup & similar-recordings client
 │   │   ├── librarySync.ts       # Library snapshot sync + configurable interval scheduler
-│   │   ├── playlistChain.ts     # Sequential Last.fm chaining engine + progress events
+│   │   ├── playlistChain.ts     # Sequential ListenBrainz chaining engine + progress events
 │   │   └── playlistSync.ts      # Chunked Plex playlist create/update sync
 │   └── routes/
 │       ├── settings.ts          # Settings CRUD + Plex connection/section discovery

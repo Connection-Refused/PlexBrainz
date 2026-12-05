@@ -7,7 +7,7 @@ import { SettingsRepo } from './db/settingsRepo.js';
 import { TrackRepo } from './db/trackRepo.js';
 import { PlaylistRepo } from './db/playlistRepo.js';
 import { PlexClient, type FetchLike } from './services/plexClient.js';
-import { LastFmClient } from './services/lastfmClient.js';
+import { ListenBrainzClient } from './services/listenbrainzClient.js';
 import { LibrarySyncService } from './services/librarySync.js';
 import { PlaylistChainService } from './services/playlistChain.js';
 import { PlaylistSyncService } from './services/playlistSync.js';
@@ -32,7 +32,7 @@ export interface AppInstance {
   trackRepo: TrackRepo;
   playlistRepo: PlaylistRepo;
   plexClient: PlexClient;
-  lastFmClient: LastFmClient;
+  listenBrainzClient: ListenBrainzClient;
   librarySync: LibrarySyncService;
   playlistChain: PlaylistChainService;
   playlistSync: PlaylistSyncService;
@@ -52,17 +52,16 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const playlistRepo = new PlaylistRepo(database);
 
   const plexClient = new PlexClient({ fetchFn: options.fetchFn });
-  const lastFmClient = new LastFmClient({ fetchFn: options.fetchFn });
+  const listenBrainzClient = new ListenBrainzClient({ fetchFn: options.fetchFn });
   const librarySync = new LibrarySyncService(settingsRepo, trackRepo, plexClient, {
     onSyncError: (err) => {
-      console.error('[Plex.FM] Scheduled library sync failed:', err.message);
+      console.error('[PlexBrainz] Scheduled library sync failed:', err.message);
     },
   });
   const playlistChain = new PlaylistChainService(
-    settingsRepo,
     trackRepo,
     playlistRepo,
-    lastFmClient,
+    listenBrainzClient,
     {
       requestDelayMs: options.chainRequestDelayMs ?? 150,
     },
@@ -86,7 +85,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'plex-fm' });
+    res.json({ ok: true, service: 'plexbrainz' });
   });
 
   app.use(
@@ -155,7 +154,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     trackRepo,
     playlistRepo,
     plexClient,
-    lastFmClient,
+    listenBrainzClient,
     librarySync,
     playlistChain,
     playlistSync,

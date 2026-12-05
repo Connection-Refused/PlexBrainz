@@ -12,7 +12,7 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-describe('Plex.FM HTTP API Integration', () => {
+describe('PlexBrainz HTTP API Integration', () => {
   let instance: AppInstance;
   let server: Server;
   let baseUrl: string;
@@ -54,6 +54,7 @@ describe('Plex.FM HTTP API Integration', () => {
                   parentTitle: "Hurry Up, We're Dreaming",
                   duration: 243000,
                   thumb: '/library/metadata/10/thumb/1',
+                  Guid: [{ id: 'mbid://11111111-1111-1111-1111-111111111110' }],
                 },
                 {
                   ratingKey: '20',
@@ -62,6 +63,7 @@ describe('Plex.FM HTTP API Integration', () => {
                   parentTitle: 'OutRun',
                   duration: 258000,
                   thumb: '/library/metadata/20/thumb/1',
+                  Guid: [{ id: 'mbid://22222222-2222-2222-2222-222222222220' }],
                 },
                 {
                   ratingKey: '30',
@@ -69,6 +71,7 @@ describe('Plex.FM HTTP API Integration', () => {
                   grandparentTitle: 'College',
                   parentTitle: 'Drive OST',
                   duration: 267000,
+                  Guid: [{ id: 'mbid://33333333-3333-3333-3333-333333333330' }],
                 },
                 {
                   ratingKey: '40',
@@ -103,30 +106,45 @@ describe('Plex.FM HTTP API Integration', () => {
         }
       }
 
-      // Mock Last.fm API
-      if (url.hostname === 'ws.audioscrobbler.com') {
-        const track = url.searchParams.get('track');
-        if (track === 'Midnight City') {
-          return jsonResponse({
-            similartracks: {
-              track: [
-                { name: 'Unavailable Track', artist: { name: 'Unknown' }, match: '0.99' },
-                { name: 'Nightcall', artist: { name: 'Kavinsky' }, match: '0.92' },
-              ],
+      // Mock ListenBrainz Labs API
+      if (url.hostname === 'labs.api.listenbrainz.org' && url.pathname === '/similar-recordings/json') {
+        const body = JSON.parse(typeof init?.body === 'string' ? init.body : '[]') as Array<{
+          recording_mbids?: string[];
+        }>;
+        const mbid = body[0]?.recording_mbids?.[0];
+        if (mbid === '11111111-1111-1111-1111-111111111110') {
+          return jsonResponse([
+            {
+              recording_mbid: '99999999-9999-9999-9999-999999999999',
+              recording_name: 'Unavailable Track',
+              artist_credit_name: 'Unknown',
+              score: 500,
             },
-          });
-        }
-        if (track === 'Nightcall') {
-          return jsonResponse({
-            similartracks: {
-              track: [
-                { name: 'Midnight City', artist: { name: 'M83' }, match: '0.95' },
-                { name: 'A Real Hero', artist: { name: 'College' }, match: '0.88' },
-              ],
+            {
+              recording_mbid: '22222222-2222-2222-2222-222222222220',
+              recording_name: 'Nightcall',
+              artist_credit_name: 'Kavinsky',
+              score: 460,
             },
-          });
+          ]);
         }
-        return jsonResponse({ similartracks: { track: [] } });
+        if (mbid === '22222222-2222-2222-2222-222222222220') {
+          return jsonResponse([
+            {
+              recording_mbid: '11111111-1111-1111-1111-111111111110',
+              recording_name: 'Midnight City',
+              artist_credit_name: 'M83',
+              score: 475,
+            },
+            {
+              recording_mbid: '33333333-3333-3333-3333-333333333330',
+              recording_name: 'A Real Hero',
+              artist_credit_name: 'College',
+              score: 440,
+            },
+          ]);
+        }
+        return jsonResponse([]);
       }
 
       return new Response('Unhandled mock URL: ' + url.toString(), { status: 500 });
@@ -140,7 +158,6 @@ describe('Plex.FM HTTP API Integration', () => {
       envDefaults: {
         plexUrl: '',
         plexToken: '',
-        lastfmApiKey: '',
         syncIntervalMinutes: 60,
       },
     });
@@ -173,7 +190,6 @@ describe('Plex.FM HTTP API Integration', () => {
       body: JSON.stringify({
         plexUrl: 'http://plex.mock:32400/',
         plexToken: 'my-secret-token',
-        lastfmApiKey: 'my-lastfm-key',
         syncIntervalMinutes: 120,
       }),
     });
@@ -183,10 +199,8 @@ describe('Plex.FM HTTP API Integration', () => {
     };
     assert.equal(savedData.settings.plexUrl, 'http://plex.mock:32400');
     assert.equal(savedData.settings.hasPlexToken, true);
-    assert.equal(savedData.settings.hasLastfmApiKey, true);
     assert.equal(savedData.settings.syncIntervalMinutes, 120);
     assert.equal('plexToken' in savedData.settings, false);
-    assert.equal('lastfmApiKey' in savedData.settings, false);
 
     // 3. Test Plex connection endpoint
     const testRes = await fetch(`${baseUrl}/api/settings/test-plex`, {

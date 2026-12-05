@@ -6,7 +6,6 @@ import { TrackArt } from './TrackArt';
 
 interface SeedSearchProps {
   libraryTrackCount: number;
-  hasLastfmKey: boolean;
   building: boolean;
   onGenerate: (params: { seedRatingKey: string; limit: number; name?: string }) => void;
   onOpenSettings: () => void;
@@ -18,7 +17,6 @@ const LIMIT_PRESETS = [10, 20, 30, 50];
 
 export function SeedSearch({
   libraryTrackCount,
-  hasLastfmKey,
   building,
   onGenerate,
   onOpenSettings,
@@ -115,8 +113,8 @@ export function SeedSearch({
             <div>
               <strong>Your local Plex music cache is empty.</strong>
               <p className="field-hint" style={{ marginTop: '0.2rem' }}>
-                Configure your Plex Server URL, Plex Token, and Last.fm API Key in Settings, then
-                sync your music library to start chaining playlists.
+                Configure your Plex Server URL and Plex Token in Settings, then sync your music
+                library to start chaining playlists via ListenBrainz.
               </p>
             </div>
           </div>
@@ -131,26 +129,6 @@ export function SeedSearch({
               disabled={syncing}
             >
               {syncing ? 'Syncing…' : 'Sync Library Now'}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {libraryTrackCount > 0 && !hasLastfmKey && (
-        <div className="banner banner-info">
-          <div className="banner-body">
-            <AlertIcon size={18} />
-            <div>
-              <strong>Last.fm API key required for chaining.</strong>
-              <p className="field-hint" style={{ marginTop: '0.2rem' }}>
-                Add your free Last.fm API key in Settings to enable sequential track similarity
-                chaining.
-              </p>
-            </div>
-          </div>
-          <div className="banner-actions">
-            <button type="button" className="btn btn-primary btn-sm" onClick={onOpenSettings}>
-              Configure Last.fm Key
             </button>
           </div>
         </div>
@@ -317,8 +295,8 @@ export function SeedSearch({
                 </span>
               </label>
               <span id="playlist-limit-hint" className="field-hint">
-                Enter a whole number between 2 and 200. Each added track becomes the next Last.fm
-                seed.
+                Enter a whole number between 2 and 200. Each added track becomes the next
+                ListenBrainz seed.
               </span>
               <input
                 ref={limitInputRef}

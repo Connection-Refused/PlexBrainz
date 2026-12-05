@@ -29,7 +29,7 @@ function describeStopReason(reason: PlaylistDetail['stopReason']): string | null
     case 'limit_reached':
       return 'Target track limit reached';
     case 'dead_end':
-      return 'Stopped early: no further Last.fm matches in local Plex library';
+      return 'Stopped early: no further ListenBrainz matches in local Plex library';
     case 'cancelled':
       return 'Stopped by user (partial draft saved locally)';
     case 'error':

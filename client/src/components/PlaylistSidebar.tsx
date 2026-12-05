@@ -56,7 +56,7 @@ export function PlaylistSidebar({
 
       {playlists.length === 0 ? (
         <p className="field-hint">
-          No playlists yet. Select a seed track and build your first sequential Last.fm chain.
+          No playlists yet. Select a seed track and build your first sequential ListenBrainz chain.
         </p>
       ) : (
         <ul className="playlist-nav-list" role="list">

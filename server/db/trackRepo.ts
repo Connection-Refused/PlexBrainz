@@ -18,6 +18,7 @@ export interface UpsertTrackInput {
   discNumber: number | null;
   year: number | null;
   thumb: string | null;
+  mbid?: string | null;
 }
 
 interface TrackRow {
@@ -32,6 +33,7 @@ interface TrackRow {
   disc_number: number | null;
   year: number | null;
   thumb: string | null;
+  mbid: string | null;
   synced_at: string;
 }
 
@@ -59,6 +61,7 @@ function mapTrackRow(row: TrackRow): LibraryTrack {
     discNumber: row.disc_number !== null && row.disc_number !== undefined ? Number(row.disc_number) : null,
     year: row.year !== null && row.year !== undefined ? Number(row.year) : null,
     thumb: row.thumb ? String(row.thumb) : null,
+    mbid: row.mbid ? String(row.mbid) : null,
     syncedAt: String(row.synced_at),
   };
 }
@@ -108,13 +111,13 @@ export class TrackRepo {
       const upsertStmt = this.database.db.prepare(`
         INSERT INTO tracks (
           rating_key, section_id, title, artist, album_artist, album,
-          duration_ms, track_number, disc_number, year, thumb,
+          duration_ms, track_number, disc_number, year, thumb, mbid,
           norm_artist, norm_album_artist, norm_title,
           loose_artist, loose_album_artist, loose_title,
           synced_at
         ) VALUES (
           ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?,
           ?, ?, ?,
           ?, ?, ?,
           ?
@@ -130,6 +133,7 @@ export class TrackRepo {
           disc_number = excluded.disc_number,
           year = excluded.year,
           thumb = excluded.thumb,
+          mbid = COALESCE(excluded.mbid, tracks.mbid),
           norm_artist = excluded.norm_artist,
           norm_album_artist = excluded.norm_album_artist,
           norm_title = excluded.norm_title,
@@ -144,6 +148,7 @@ export class TrackRepo {
         const albumArtist = track.albumArtist.trim() || artist;
         const title = track.title.trim();
         const album = track.album.trim();
+        const mbid = track.mbid?.trim().toLowerCase() || null;
 
         upsertStmt.run(
           track.ratingKey,
@@ -157,6 +162,7 @@ export class TrackRepo {
           track.discNumber,
           track.year,
           track.thumb,
+          mbid,
           normalizeExact(artist),
           normalizeExact(albumArtist),
           normalizeExact(title),
@@ -185,8 +191,33 @@ export class TrackRepo {
     return row ? mapTrackRow(row) : null;
   }
 
+  setMbid(ratingKey: string, mbid: string | null): void {
+    const normalized = mbid?.trim().toLowerCase() || null;
+    this.database.db
+      .prepare('UPDATE tracks SET mbid = ? WHERE rating_key = ?')
+      .run(normalized, ratingKey);
+  }
+
+  findByMbid(mbid: string, excludeRatingKeys?: ReadonlySet<string>): LibraryTrack | null {
+    const normalized = mbid.trim().toLowerCase();
+    if (!normalized) return null;
+    const rows = this.database.db
+      .prepare(
+        `SELECT * FROM tracks
+         WHERE mbid = ?
+         ORDER BY rating_key ASC`,
+      )
+      .all(normalized) as unknown as TrackRow[];
+    for (const row of rows) {
+      if (!excludeRatingKeys || !excludeRatingKeys.has(String(row.rating_key))) {
+        return mapTrackRow(row);
+      }
+    }
+    return null;
+  }
+
   /**
-   * Matches a Last.fm candidate `(artist, title)` against the local Plex SQLite
+   * Matches a ListenBrainz candidate `(artist, title)` against the local Plex SQLite
    * index using tiered exact-then-loose normalized matching.
    */
   findMatch(

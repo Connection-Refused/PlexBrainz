@@ -137,7 +137,7 @@ describe('TrackRepo tiered matching', () => {
       const fallbackDaft = repo.findMatch('Daft Punk', 'Instant Crush', new Set(['104']));
       assert.equal(fallbackDaft?.ratingKey, '103');
 
-      // Diacritic folding matches plain ASCII Last.fm name
+      // Diacritic folding matches plain ASCII ListenBrainz name
       const sigur = repo.findMatch('Sigur Ros', 'Svefn-g-englar');
       assert.equal(sigur?.ratingKey, '105');
 

@@ -44,7 +44,7 @@ export function Header({
       >
         <PlexLogoIcon size={30} />
         <span className="brand-wordmark">
-          plex<span className="brand-fm">.FM</span>
+          plex<span className="brand-fm">Brainz</span>
         </span>
       </a>
 

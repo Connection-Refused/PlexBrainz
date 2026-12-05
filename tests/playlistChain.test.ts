@@ -1,11 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadEnvDefaults } from '../server/config.js';
 import { AppDatabase } from '../server/db/database.js';
-import { SettingsRepo } from '../server/db/settingsRepo.js';
 import { TrackRepo, type UpsertTrackInput } from '../server/db/trackRepo.js';
 import { PlaylistRepo } from '../server/db/playlistRepo.js';
-import { LastFmClient } from '../server/services/lastfmClient.js';
+import { ListenBrainzClient } from '../server/services/listenbrainzClient.js';
 import { PlaylistChainService } from '../server/services/playlistChain.js';
 import type { ChainStepEvent } from '../shared/types.js';
 
@@ -14,6 +12,7 @@ function makeTrack(
   artist: string,
   title: string,
   album = 'Test Album',
+  mbid: string | null = null,
 ): UpsertTrackInput {
   return {
     ratingKey,
@@ -27,6 +26,7 @@ function makeTrack(
     discNumber: 1,
     year: 2010,
     thumb: `/library/metadata/${ratingKey}/thumb`,
+    mbid,
   };
 }
 
@@ -37,84 +37,118 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-describe('Sequential Last.fm Chaining Algorithm', () => {
+function parseJsonBody<T>(init?: RequestInit): T {
+  const raw = typeof init?.body === 'string' ? init.body : '[]';
+  return JSON.parse(raw) as T;
+}
+
+describe('Sequential ListenBrainz Chaining Algorithm', () => {
   it('skips missing tracks, picks first local match in order, and chains using the newly added track as the next seed', async () => {
     const database = new AppDatabase(':memory:');
     try {
-      const env = loadEnvDefaults({ LASTFM_API_KEY: 'test-lastfm-key' });
-      const settingsRepo = new SettingsRepo(database, env);
       const trackRepo = new TrackRepo(database);
       const playlistRepo = new PlaylistRepo(database);
 
       trackRepo.syncLibrarySnapshot([
-        makeTrack('1', 'Daft Punk', 'Digital Love'),
-        makeTrack('2', 'Justice', 'D.A.N.C.E.'),
-        makeTrack('3', 'Phoenix', 'Lisztomania'),
-        makeTrack('4', 'MGMT', 'Kids'),
-        makeTrack('5', 'Metronomy', 'The Look'),
+        makeTrack('1', 'Daft Punk', 'Digital Love', 'Discovery', 'mbid-digital-love'),
+        makeTrack('2', 'Justice', 'D.A.N.C.E.', 'Cross', 'mbid-dance'),
+        makeTrack('3', 'Phoenix', 'Lisztomania', 'Wolfgang Amadeus Phoenix', 'mbid-lisztomania'),
+        makeTrack('4', 'MGMT', 'Kids', 'Oracular Spectacular', 'mbid-kids'),
+        makeTrack('5', 'Metronomy', 'The Look', 'The English Riviera', 'mbid-the-look'),
       ]);
 
-      const queriedSeeds: Array<{ artist: string; track: string; url: URL }> = [];
+      const queriedMbids: string[] = [];
 
-      const mockFetch: typeof fetch = async (input) => {
+      const mockFetch: typeof fetch = async (input, init) => {
         const url = new URL(typeof input === 'string' ? input : input.toString());
-        assert.equal(url.searchParams.get('method'), 'track.getSimilar');
-        assert.equal(url.searchParams.get('autocorrect'), '1');
-        assert.equal(url.searchParams.get('format'), 'json');
-        assert.equal(url.searchParams.get('api_key'), 'test-lastfm-key');
+        assert.equal(url.pathname, '/similar-recordings/json');
+        assert.equal(init?.method, 'POST');
 
-        const artist = url.searchParams.get('artist') ?? '';
-        const track = url.searchParams.get('track') ?? '';
-        queriedSeeds.push({ artist, track, url });
+        const body = parseJsonBody<Array<{ recording_mbids?: string[]; algorithm?: string }>>(init);
+        const seedMbid = body[0]?.recording_mbids?.[0] ?? '';
+        queriedMbids.push(seedMbid);
 
-        const key = `${artist}::${track}`;
-        if (key === 'Daft Punk::Digital Love') {
-          return jsonResponse({
-            similartracks: {
-              track: [
-                { name: 'Not In Library 1', artist: { name: 'Modjo' }, match: '0.99' },
-                { name: 'Not In Library 2', artist: { name: 'Stardust' }, match: '0.95' },
-                { name: 'D.A.N.C.E.', artist: { name: 'Justice' }, match: '0.88' },
-                { name: 'Kids', artist: { name: 'MGMT' }, match: '0.80' },
-              ],
+        if (seedMbid === 'mbid-digital-love') {
+          return jsonResponse([
+            {
+              recording_mbid: 'mbid-missing-1',
+              recording_name: 'Not In Library 1',
+              artist_credit_name: 'Modjo',
+              score: 500,
             },
-          });
-        }
-        if (key === 'Justice::D.A.N.C.E.') {
-          return jsonResponse({
-            similartracks: {
-              track: [
-                // Already in playlist (seed) -> must be skipped!
-                { name: 'Digital Love', artist: { name: 'Daft Punk' }, match: '0.96' },
-                { name: 'Missing French Track', artist: { name: 'Kavinsky' }, match: '0.90' },
-                { name: 'Lisztomania', artist: { name: 'Phoenix' }, match: '0.84' },
-              ],
+            {
+              recording_mbid: 'mbid-missing-2',
+              recording_name: 'Not In Library 2',
+              artist_credit_name: 'Stardust',
+              score: 480,
             },
-          });
-        }
-        if (key === 'Phoenix::Lisztomania') {
-          return jsonResponse({
-            similartracks: {
-              track: [
-                // Duplicates -> skipped
-                { name: 'D.A.N.C.E.', artist: { name: 'Justice' }, match: '0.92' },
-                { name: 'Digital Love', artist: { name: 'Daft Punk' }, match: '0.89' },
-                { name: 'Kids', artist: { name: 'MGMT' }, match: '0.81' },
-              ],
+            {
+              recording_mbid: 'mbid-dance',
+              recording_name: 'D.A.N.C.E.',
+              artist_credit_name: 'Justice',
+              score: 440,
             },
-          });
+            {
+              recording_mbid: 'mbid-kids',
+              recording_name: 'Kids',
+              artist_credit_name: 'MGMT',
+              score: 400,
+            },
+          ]);
         }
-        return jsonResponse({ similartracks: { track: [] } });
+        if (seedMbid === 'mbid-dance') {
+          return jsonResponse([
+            // Already in playlist (seed) -> must be skipped!
+            {
+              recording_mbid: 'mbid-digital-love',
+              recording_name: 'Digital Love',
+              artist_credit_name: 'Daft Punk',
+              score: 490,
+            },
+            {
+              recording_mbid: 'mbid-missing-3',
+              recording_name: 'Missing French Track',
+              artist_credit_name: 'Kavinsky',
+              score: 450,
+            },
+            {
+              recording_mbid: 'mbid-lisztomania',
+              recording_name: 'Lisztomania',
+              artist_credit_name: 'Phoenix',
+              score: 420,
+            },
+          ]);
+        }
+        if (seedMbid === 'mbid-lisztomania') {
+          return jsonResponse([
+            // Duplicates -> skipped
+            {
+              recording_mbid: 'mbid-dance',
+              recording_name: 'D.A.N.C.E.',
+              artist_credit_name: 'Justice',
+              score: 460,
+            },
+            {
+              recording_mbid: 'mbid-digital-love',
+              recording_name: 'Digital Love',
+              artist_credit_name: 'Daft Punk',
+              score: 445,
+            },
+            {
+              recording_mbid: 'mbid-kids',
+              recording_name: 'Kids',
+              artist_credit_name: 'MGMT',
+              score: 405,
+            },
+          ]);
+        }
+        return jsonResponse([]);
       };
 
-      const lastFmClient = new LastFmClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 });
-      const chainService = new PlaylistChainService(
-        settingsRepo,
-        trackRepo,
-        playlistRepo,
-        lastFmClient,
-        { requestDelayMs: 0 },
-      );
+      const lbClient = new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 });
+      const chainService = new PlaylistChainService(trackRepo, playlistRepo, lbClient, {
+        requestDelayMs: 0,
+      });
 
       const events: ChainStepEvent[] = [];
       const result = await chainService.generatePlaylist({
@@ -135,11 +169,8 @@ describe('Sequential Last.fm Chaining Algorithm', () => {
         ['1', '2', '3', '4'],
       );
 
-      // Verify each hop queried Last.fm with the NEWLY ADDED track as the seed
-      assert.deepEqual(
-        queriedSeeds.map((q) => `${q.artist}::${q.track}`),
-        ['Daft Punk::Digital Love', 'Justice::D.A.N.C.E.', 'Phoenix::Lisztomania'],
-      );
+      // Verify each hop queried ListenBrainz with the NEWLY ADDED track's MBID as the seed
+      assert.deepEqual(queriedMbids, ['mbid-digital-love', 'mbid-dance', 'mbid-lisztomania']);
 
       // Verify chaining provenance metadata stored in SQLite
       assert.equal(result.playlist.tracks[0]?.sourceSeedRatingKey, null);
@@ -171,33 +202,42 @@ describe('Sequential Last.fm Chaining Algorithm', () => {
   it('deduplicates alternate remaster/deluxe editions of songs already in the playlist', async () => {
     const database = new AppDatabase(':memory:');
     try {
-      const env = loadEnvDefaults({ LASTFM_API_KEY: 'key' });
-      const settingsRepo = new SettingsRepo(database, env);
       const trackRepo = new TrackRepo(database);
       const playlistRepo = new PlaylistRepo(database);
 
       trackRepo.syncLibrarySnapshot([
-        makeTrack('10', 'Queen', 'Bohemian Rhapsody', 'A Night at the Opera'),
-        makeTrack('11', 'Queen', 'Bohemian Rhapsody (2011 Remaster)', 'Greatest Hits'),
-        makeTrack('12', 'David Bowie', 'Heroes'),
+        makeTrack('10', 'Queen', 'Bohemian Rhapsody', 'A Night at the Opera', 'mbid-bohemian-orig'),
+        makeTrack(
+          '11',
+          'Queen',
+          'Bohemian Rhapsody (2011 Remaster)',
+          'Greatest Hits',
+          'mbid-bohemian-remaster',
+        ),
+        makeTrack('12', 'David Bowie', 'Heroes', 'Heroes', 'mbid-heroes'),
       ]);
 
       const mockFetch: typeof fetch = async () =>
-        jsonResponse({
-          similartracks: {
-            track: [
-              // Must NOT match ratingKey 11 because Bohemian Rhapsody is already in the playlist!
-              { name: 'Bohemian Rhapsody (2011 Remaster)', artist: { name: 'Queen' }, match: '0.99' },
-              { name: 'Heroes', artist: { name: 'David Bowie' }, match: '0.85' },
-            ],
+        jsonResponse([
+          // Must NOT match ratingKey 11 because Bohemian Rhapsody is already in the playlist!
+          {
+            recording_mbid: 'mbid-bohemian-remaster',
+            recording_name: 'Bohemian Rhapsody (2011 Remaster)',
+            artist_credit_name: 'Queen',
+            score: 495,
           },
-        });
+          {
+            recording_mbid: 'mbid-heroes',
+            recording_name: 'Heroes',
+            artist_credit_name: 'David Bowie',
+            score: 425,
+          },
+        ]);
 
       const chainService = new PlaylistChainService(
-        settingsRepo,
         trackRepo,
         playlistRepo,
-        new LastFmClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
         { requestDelayMs: 0 },
       );
 
@@ -215,35 +255,35 @@ describe('Sequential Last.fm Chaining Algorithm', () => {
   it('handles dead ends cleanly when no further matches exist in the local library', async () => {
     const database = new AppDatabase(':memory:');
     try {
-      const env = loadEnvDefaults({ LASTFM_API_KEY: 'key' });
-      const settingsRepo = new SettingsRepo(database, env);
       const trackRepo = new TrackRepo(database);
       const playlistRepo = new PlaylistRepo(database);
 
       trackRepo.syncLibrarySnapshot([
-        makeTrack('1', 'Artist A', 'Track A'),
-        makeTrack('2', 'Artist B', 'Track B'),
+        makeTrack('1', 'Artist A', 'Track A', 'Album A', 'mbid-a'),
+        makeTrack('2', 'Artist B', 'Track B', 'Album B', 'mbid-b'),
       ]);
 
-      const mockFetch: typeof fetch = async (input) => {
-        const url = new URL(typeof input === 'string' ? input : input.toString());
-        if (url.searchParams.get('track') === 'Track A') {
-          // Also verify single-object similartracks.track handling
-          return jsonResponse({
-            similartracks: {
-              track: { name: 'Track B', artist: { name: 'Artist B' }, match: '0.9' },
+      const mockFetch: typeof fetch = async (_input, init) => {
+        const body = parseJsonBody<Array<{ recording_mbids?: string[] }>>(init);
+        const seedMbid = body[0]?.recording_mbids?.[0];
+        if (seedMbid === 'mbid-a') {
+          return jsonResponse([
+            {
+              recording_mbid: 'mbid-b',
+              recording_name: 'Track B',
+              artist_credit_name: 'Artist B',
+              score: 300,
             },
-          });
+          ]);
         }
-        // Track B returns Last.fm error 6 (Track not found)
-        return jsonResponse({ error: 6, message: 'Track not found' });
+        // Track B has no similar recordings
+        return jsonResponse([]);
       };
 
       const chainService = new PlaylistChainService(
-        settingsRepo,
         trackRepo,
         playlistRepo,
-        new LastFmClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
         { requestDelayMs: 0 },
       );
 
@@ -259,48 +299,69 @@ describe('Sequential Last.fm Chaining Algorithm', () => {
     }
   });
 
-  it('retries Last.fm with a cleaned title when raw Plex edition tag returns no results', async () => {
+  it('resolves and caches missing MusicBrainz MBID via recording-search with cleaned title fallback', async () => {
     const database = new AppDatabase(':memory:');
     try {
-      const env = loadEnvDefaults({ LASTFM_API_KEY: 'key' });
-      const settingsRepo = new SettingsRepo(database, env);
       const trackRepo = new TrackRepo(database);
       const playlistRepo = new PlaylistRepo(database);
 
+      // Seed track has NO mbid initially
       trackRepo.syncLibrarySnapshot([
-        makeTrack('1', 'Fleetwood Mac', 'Dreams (2004 Remaster)'),
-        makeTrack('2', 'Fleetwood Mac', 'The Chain'),
+        makeTrack('1', 'Fleetwood Mac', 'Dreams (2004 Remaster)', 'Rumours', null),
+        makeTrack('2', 'Fleetwood Mac', 'The Chain', 'Rumours', null),
       ]);
 
-      const calls: string[] = [];
-      const mockFetch: typeof fetch = async (input) => {
+      const searchQueries: string[] = [];
+      const mockFetch: typeof fetch = async (input, init) => {
         const url = new URL(typeof input === 'string' ? input : input.toString());
-        const track = url.searchParams.get('track') ?? '';
-        calls.push(track);
-        if (track === 'Dreams (2004 Remaster)') {
-          return jsonResponse({ error: 6, message: 'Track not found' });
+        if (url.pathname === '/recording-search/json') {
+          const body = parseJsonBody<Array<{ query?: string }>>(init);
+          const q = body[0]?.query ?? '';
+          searchQueries.push(q);
+          if (q === 'Dreams (2004 Remaster) Fleetwood Mac') {
+            return jsonResponse([]);
+          }
+          return jsonResponse([
+            {
+              recording_mbid: 'mbid-dreams-resolved',
+              recording_name: 'Dreams',
+              artist_credit_name: 'Fleetwood Mac',
+              release_name: 'Rumours',
+            },
+          ]);
         }
-        return jsonResponse({
-          similartracks: {
-            track: [{ name: 'The Chain', artist: { name: 'Fleetwood Mac' }, match: '0.91' }],
-          },
-        });
+        if (url.pathname === '/similar-recordings/json') {
+          return jsonResponse([
+            {
+              recording_mbid: 'mbid-the-chain',
+              recording_name: 'The Chain',
+              artist_credit_name: 'Fleetwood Mac',
+              score: 455,
+            },
+          ]);
+        }
+        return jsonResponse([]);
       };
 
       const chainService = new PlaylistChainService(
-        settingsRepo,
         trackRepo,
         playlistRepo,
-        new LastFmClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
         { requestDelayMs: 0 },
       );
 
       const res = await chainService.generatePlaylist({ seedRatingKey: '1', limit: 2 });
-      assert.deepEqual(calls, ['Dreams (2004 Remaster)', 'Dreams']);
+      assert.deepEqual(searchQueries, [
+        'Dreams (2004 Remaster) Fleetwood Mac',
+        'Dreams Fleetwood Mac',
+      ]);
       assert.deepEqual(
         res.playlist.tracks.map((t) => t.ratingKey),
         ['1', '2'],
       );
+      // Both seed MBID and matched candidate MBID should now be cached in SQLite
+      assert.equal(trackRepo.getByRatingKey('1')?.mbid, 'mbid-dreams-resolved');
+      assert.equal(trackRepo.getByRatingKey('2')?.mbid, 'mbid-the-chain');
     } finally {
       database.close();
     }
@@ -309,15 +370,13 @@ describe('Sequential Last.fm Chaining Algorithm', () => {
   it('supports cancellation via AbortSignal and keeps the partial playlist draft locally', async () => {
     const database = new AppDatabase(':memory:');
     try {
-      const env = loadEnvDefaults({ LASTFM_API_KEY: 'key' });
-      const settingsRepo = new SettingsRepo(database, env);
       const trackRepo = new TrackRepo(database);
       const playlistRepo = new PlaylistRepo(database);
 
       trackRepo.syncLibrarySnapshot([
-        makeTrack('1', 'A', 'One'),
-        makeTrack('2', 'B', 'Two'),
-        makeTrack('3', 'C', 'Three'),
+        makeTrack('1', 'A', 'One', 'Album', 'mbid-1'),
+        makeTrack('2', 'B', 'Two', 'Album', 'mbid-2'),
+        makeTrack('3', 'C', 'Three', 'Album', 'mbid-3'),
       ]);
 
       const controller = new AbortController();
@@ -326,24 +385,29 @@ describe('Sequential Last.fm Chaining Algorithm', () => {
       const mockFetch: typeof fetch = async () => {
         hopNum += 1;
         if (hopNum === 1) {
-          return jsonResponse({
-            similartracks: {
-              track: [{ name: 'Two', artist: { name: 'B' }, match: '0.9' }],
+          return jsonResponse([
+            {
+              recording_mbid: 'mbid-2',
+              recording_name: 'Two',
+              artist_credit_name: 'B',
+              score: 300,
             },
-          });
+          ]);
         }
-        return jsonResponse({
-          similartracks: {
-            track: [{ name: 'Three', artist: { name: 'C' }, match: '0.9' }],
+        return jsonResponse([
+          {
+            recording_mbid: 'mbid-3',
+            recording_name: 'Three',
+            artist_credit_name: 'C',
+            score: 300,
           },
-        });
+        ]);
       };
 
       const chainService = new PlaylistChainService(
-        settingsRepo,
         trackRepo,
         playlistRepo,
-        new LastFmClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
         { requestDelayMs: 0 },
       );
 

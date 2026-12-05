@@ -12,7 +12,6 @@ const SETTING_KEYS = {
   plexToken: 'plex_token',
   plexMachineId: 'plex_machine_id',
   plexSectionIds: 'plex_section_ids',
-  lastfmApiKey: 'lastfm_api_key',
   syncIntervalMinutes: 'sync_interval_minutes',
 } as const;
 
@@ -44,7 +43,6 @@ export class SettingsRepo {
     const plexTokenRaw = this.getRaw(SETTING_KEYS.plexToken);
     const plexMachineIdRaw = this.getRaw(SETTING_KEYS.plexMachineId);
     const plexSectionIdsRaw = this.getRaw(SETTING_KEYS.plexSectionIds);
-    const lastfmApiKeyRaw = this.getRaw(SETTING_KEYS.lastfmApiKey);
     const syncIntervalRaw = this.getRaw(SETTING_KEYS.syncIntervalMinutes);
 
     let plexSectionIds = this.envDefaults.plexSectionIds;
@@ -64,7 +62,6 @@ export class SettingsRepo {
       plexToken: plexTokenRaw !== null ? plexTokenRaw : this.envDefaults.plexToken,
       plexMachineId: plexMachineIdRaw !== null ? plexMachineIdRaw : '',
       plexSectionIds,
-      lastfmApiKey: lastfmApiKeyRaw !== null ? lastfmApiKeyRaw : this.envDefaults.lastfmApiKey,
       syncIntervalMinutes:
         syncIntervalRaw !== null
           ? parseSyncInterval(syncIntervalRaw, this.envDefaults.syncIntervalMinutes)
@@ -96,12 +93,6 @@ export class SettingsRepo {
           new Set(patch.plexSectionIds.map((s) => String(s).trim()).filter(Boolean)),
         );
         this.setRaw(SETTING_KEYS.plexSectionIds, JSON.stringify(cleaned), now);
-      }
-
-      if (patch.clearLastfmApiKey) {
-        this.setRaw(SETTING_KEYS.lastfmApiKey, '', now);
-      } else if (patch.lastfmApiKey !== undefined && patch.lastfmApiKey.trim() !== '') {
-        this.setRaw(SETTING_KEYS.lastfmApiKey, patch.lastfmApiKey.trim(), now);
       }
 
       if (patch.syncIntervalMinutes !== undefined) {

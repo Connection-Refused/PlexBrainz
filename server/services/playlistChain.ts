@@ -1,8 +1,7 @@
-import type { SettingsRepo } from '../db/settingsRepo.js';
 import type { TrackRepo } from '../db/trackRepo.js';
 import type { PlaylistRepo } from '../db/playlistRepo.js';
-import type { LastFmClient } from './lastfmClient.js';
-import { buildCanonicalTrackKey, cleanTrackTitleForQuery } from './normalize.js';
+import type { ListenBrainzClient } from './listenbrainzClient.js';
+import { buildCanonicalTrackKey } from './normalize.js';
 import type {
   ChainStepEvent,
   ChainStopReason,
@@ -11,9 +10,9 @@ import type {
 } from '../../shared/types.js';
 
 export interface PlaylistChainOptions {
-  /** Number of similar candidates requested from Last.fm per hop */
+  /** Number of similar candidates requested from ListenBrainz per hop */
   similarLimit?: number;
-  /** Polite delay between Last.fm API calls (ms) */
+  /** Polite delay between ListenBrainz API calls (ms) */
   requestDelayMs?: number;
   /** Max allowed playlist size */
   maxLimit?: number;
@@ -61,10 +60,9 @@ export class PlaylistChainService {
   private readonly maxLimit: number;
 
   constructor(
-    private readonly settingsRepo: SettingsRepo,
     private readonly trackRepo: TrackRepo,
     private readonly playlistRepo: PlaylistRepo,
-    private readonly lastFmClient: LastFmClient,
+    private readonly listenBrainzClient: ListenBrainzClient,
     options: PlaylistChainOptions = {},
   ) {
     this.similarLimit = options.similarLimit ?? 100;
@@ -73,11 +71,11 @@ export class PlaylistChainService {
   }
 
   /**
-   * Builds a playlist sequentially by chaining Last.fm `track.getSimilar` calls:
-   * 1. Start with the selected Plex seed track.
-   * 2. Fetch ordered similar tracks from Last.fm (`autocorrect=1`).
+   * Builds a playlist sequentially by chaining ListenBrainz `similar-recordings` calls:
+   * 1. Start with the selected Plex seed track (resolving its MusicBrainz Recording MBID if needed).
+   * 2. Fetch ordered similar recordings from ListenBrainz Labs.
    * 3. Walk candidates in order until one matches a track in the local Plex SQLite library
-   *    that is not already in the playlist.
+   *    (by MBID first, then normalized artist/title) that is not already in the playlist.
    * 4. Append the matched track to the local SQLite playlist and make it the next seed track.
    * 5. Repeat until `limit` is reached, cancelled, or no further local matches exist.
    */
@@ -90,11 +88,6 @@ export class PlaylistChainService {
     const targetLimit = Math.floor(Number(params.limit));
     if (!Number.isFinite(targetLimit) || targetLimit < 1 || targetLimit > this.maxLimit) {
       throw new Error(`Playlist limit must be an integer between 1 and ${this.maxLimit}.`);
-    }
-
-    const { lastfmApiKey } = this.settingsRepo.getSettings();
-    if (targetLimit > 1 && !lastfmApiKey.trim()) {
-      throw new Error('Last.fm API key is not configured. Add it in Settings first.');
     }
 
     const playlistName =
@@ -162,30 +155,45 @@ export class PlaylistChainService {
 
         hopsPerformed += 1;
 
-        let similar = await this.lastFmClient.getSimilarTracks({
-          apiKey: lastfmApiKey,
-          artist: currentSeed.artist,
-          track: currentSeed.title,
-          limit: this.similarLimit,
-          autocorrect: 1,
-          signal: params.signal,
-        });
-
-        // Smart fallback: if Plex title had edition tags like "(2011 Remaster)"
-        // and raw lookup returned 0 results, retry once with cleaned title.
-        if (similar.length === 0) {
-          const cleanedTitle = cleanTrackTitleForQuery(currentSeed.title);
-          if (cleanedTitle && cleanedTitle.toLowerCase() !== currentSeed.title.toLowerCase()) {
-            similar = await this.lastFmClient.getSimilarTracks({
-              apiKey: lastfmApiKey,
-              artist: currentSeed.artist,
-              track: cleanedTitle,
-              limit: this.similarLimit,
-              autocorrect: 1,
-              signal: params.signal,
-            });
+        let seedMbid = currentSeed.mbid;
+        if (!seedMbid) {
+          seedMbid = await this.listenBrainzClient.resolveRecordingMbid({
+            artist: currentSeed.artist,
+            track: currentSeed.title,
+            signal: params.signal,
+          });
+          if (seedMbid) {
+            this.trackRepo.setMbid(currentSeed.ratingKey, seedMbid);
+            currentSeed = { ...currentSeed, mbid: seedMbid };
           }
         }
+
+        if (!seedMbid) {
+          stopReason = 'dead_end';
+          params.onEvent?.({
+            type: 'dead_end',
+            playlistId,
+            currentCount,
+            targetLimit,
+            seedTrack: {
+              ratingKey: currentSeed.ratingKey,
+              title: currentSeed.title,
+              artist: currentSeed.artist,
+            },
+            candidatesChecked: 0,
+            skippedMissing: 0,
+            skippedDuplicate: 0,
+            stopReason: 'dead_end',
+            message: `Could not find a MusicBrainz Recording ID for "${currentSeed.title}" by ${currentSeed.artist}.`,
+          });
+          break;
+        }
+
+        const similar = await this.listenBrainzClient.getSimilarTracks({
+          mbid: seedMbid,
+          limit: this.similarLimit,
+          signal: params.signal,
+        });
 
         let matchedNext: LibraryTrack | null = null;
         let matchedScore = 0;
@@ -206,15 +214,17 @@ export class PlaylistChainService {
             continue;
           }
 
-          const localMatch = this.trackRepo.findMatch(
-            candidate.artist,
-            candidate.name,
-            usedRatingKeys,
-          );
+          let localMatch =
+            (candidate.mbid
+              ? this.trackRepo.findByMbid(candidate.mbid, usedRatingKeys)
+              : null) ??
+            this.trackRepo.findMatch(candidate.artist, candidate.name, usedRatingKeys);
 
           if (!localMatch) {
             // Check whether it missed because every local copy was already used vs truly missing
-            const anyLocal = this.trackRepo.findMatch(candidate.artist, candidate.name);
+            const anyLocal =
+              (candidate.mbid ? this.trackRepo.findByMbid(candidate.mbid) : null) ??
+              this.trackRepo.findMatch(candidate.artist, candidate.name);
             if (anyLocal) {
               hopSkippedDuplicate += 1;
               totalSkippedDuplicate += 1;
@@ -230,6 +240,11 @@ export class PlaylistChainService {
             hopSkippedDuplicate += 1;
             totalSkippedDuplicate += 1;
             continue;
+          }
+
+          if (!localMatch.mbid && candidate.mbid) {
+            this.trackRepo.setMbid(localMatch.ratingKey, candidate.mbid);
+            localMatch = { ...localMatch, mbid: candidate.mbid };
           }
 
           matchedNext = localMatch;
@@ -254,7 +269,7 @@ export class PlaylistChainService {
             skippedMissing: hopSkippedMissing,
             skippedDuplicate: hopSkippedDuplicate,
             stopReason: 'dead_end',
-            message: `No more matching tracks found after "${currentSeed.title}" (${hopChecked} Last.fm candidates checked).`,
+            message: `No more matching tracks found after "${currentSeed.title}" (${hopChecked} ListenBrainz candidates checked).`,
           });
           break;
         }
@@ -292,7 +307,7 @@ export class PlaylistChainService {
           candidatesChecked: hopChecked,
           skippedMissing: hopSkippedMissing,
           skippedDuplicate: hopSkippedDuplicate,
-          message: `Added #${currentCount}: "${matchedNext.title}" by ${matchedNext.artist} (Last.fm rank #${matchedRank})`,
+          message: `Added #${currentCount}: "${matchedNext.title}" by ${matchedNext.artist} (ListenBrainz rank #${matchedRank})`,
         });
       }
     } catch (err) {

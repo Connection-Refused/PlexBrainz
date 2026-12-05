@@ -47,8 +47,6 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
   const [plexUrl, setPlexUrl] = useState('');
   const [plexToken, setPlexToken] = useState('');
   const [showPlexToken, setShowPlexToken] = useState(false);
-  const [lastfmApiKey, setLastfmApiKey] = useState('');
-  const [showLastfmKey, setShowLastfmKey] = useState(false);
   const [syncIntervalMinutes, setSyncIntervalMinutes] = useState(60);
   const [selectedSectionIds, setSelectedSectionIds] = useState<string[]>([]);
 
@@ -71,9 +69,7 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
       if (settings) {
         setPlexUrl(settings.plexUrl);
         setPlexToken('');
-        setLastfmApiKey('');
         setShowPlexToken(false);
-        setShowLastfmKey(false);
         setSyncIntervalMinutes(settings.syncIntervalMinutes);
         setSelectedSectionIds(settings.plexSectionIds);
         setUrlError(null);
@@ -144,7 +140,6 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
         plexUrl: plexUrl.trim(),
         plexToken: plexToken.trim() || undefined,
         plexSectionIds: selectedSectionIds,
-        lastfmApiKey: lastfmApiKey.trim() || undefined,
         syncIntervalMinutes,
       });
       onClose();
@@ -167,7 +162,7 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
     >
       <div className="dialog-inner">
         <div className="dialog-header">
-          <h2 id="settings-dialog-title">Plex.FM Settings</h2>
+          <h2 id="settings-dialog-title">PlexBrainz Settings</h2>
           <button
             type="button"
             className="btn btn-ghost btn-icon"
@@ -336,50 +331,6 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
               </div>
             )}
           </fieldset>
-
-          <div className="form-group">
-            <label htmlFor="settings-lastfm-key">
-              Last.fm API Key{' '}
-              {settings?.hasLastfmApiKey && (
-                <span className="badge badge-synced" style={{ marginInlineStart: '0.4rem' }}>
-                  <CheckCircleIcon size={11} />
-                  <span>Saved</span>
-                </span>
-              )}
-            </label>
-            <span id="lastfm-key-hint" className="field-hint">
-              {settings?.hasLastfmApiKey
-                ? 'Leave blank to keep your saved Last.fm API key, or paste a new key.'
-                : 'Required for track.getSimilar sequential chaining.'}
-            </span>
-            <div className="input-with-action">
-              <input
-                id="settings-lastfm-key"
-                name="lastfmApiKey"
-                type={showLastfmKey ? 'text' : 'password'}
-                value={lastfmApiKey}
-                onChange={(e) => setLastfmApiKey(e.target.value)}
-                aria-describedby="lastfm-key-hint"
-                placeholder={
-                  settings?.hasLastfmApiKey ? '•••••••••••• (saved)' : 'Enter Last.fm API key'
-                }
-                autoComplete="off"
-                autoCorrect="off"
-                autoCapitalize="none"
-                spellCheck={false}
-                enterKeyHint="next"
-              />
-              <button
-                type="button"
-                className="btn btn-icon"
-                aria-pressed={showLastfmKey}
-                aria-label={showLastfmKey ? 'Hide Last.fm API key' : 'Show Last.fm API key'}
-                onClick={() => setShowLastfmKey((prev) => !prev)}
-              >
-                {showLastfmKey ? <EyeOffIcon size={16} /> : <EyeIcon size={16} />}
-              </button>
-            </div>
-          </div>
 
           <div className="form-group">
             <label htmlFor="settings-sync-interval">Automatic Plex Library Sync Interval</label>

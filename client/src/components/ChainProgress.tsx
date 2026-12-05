@@ -24,7 +24,7 @@ export function ChainProgress({
             <SparkChainIcon size={17} /> Chaining Similar Tracks…
           </h2>
           <p className="field-hint">
-            {latest?.message || 'Querying Last.fm and matching against your local Plex library…'}
+            {latest?.message || 'Querying ListenBrainz and matching against your local Plex library…'}
           </p>
         </div>
 

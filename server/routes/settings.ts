@@ -54,8 +54,6 @@ export function createSettingsRouter(deps: {
       plexToken: typeof body.plexToken === 'string' ? body.plexToken : undefined,
       clearPlexToken: Boolean(body.clearPlexToken),
       plexSectionIds: body.plexSectionIds?.map((s) => String(s).trim()).filter(Boolean),
-      lastfmApiKey: typeof body.lastfmApiKey === 'string' ? body.lastfmApiKey : undefined,
-      clearLastfmApiKey: Boolean(body.clearLastfmApiKey),
       syncIntervalMinutes:
         body.syncIntervalMinutes !== undefined ? Math.floor(Number(body.syncIntervalMinutes)) : undefined,
     });

@@ -13,11 +13,11 @@ const instance = createApp({
 });
 
 const server = instance.app.listen(envDefaults.port, envDefaults.host, () => {
-  console.log(`Plex.FM server listening on http://${envDefaults.host}:${envDefaults.port}`);
+  console.log(`PlexBrainz server listening on http://${envDefaults.host}:${envDefaults.port}`);
 });
 
 function shutdown(signal: string): void {
-  console.log(`\n[Plex.FM] Received ${signal}, shutting down cleanly...`);
+  console.log(`\n[PlexBrainz] Received ${signal}, shutting down cleanly...`);
   server.close(() => {
     instance.close();
     process.exit(0);

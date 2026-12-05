@@ -17,6 +17,7 @@ export interface LibraryTrack {
   discNumber: number | null;
   year: number | null;
   thumb: string | null;
+  mbid: string | null;
   syncedAt: string;
 }
 
@@ -63,7 +64,6 @@ export interface AppSettings {
   plexToken: string;
   plexMachineId: string;
   plexSectionIds: string[];
-  lastfmApiKey: string;
   syncIntervalMinutes: number;
 }
 
@@ -72,7 +72,6 @@ export interface PublicSettings {
   hasPlexToken: boolean;
   plexMachineId: string;
   plexSectionIds: string[];
-  hasLastfmApiKey: boolean;
   syncIntervalMinutes: number;
 }
 
@@ -81,8 +80,6 @@ export interface UpdateSettingsPayload {
   plexToken?: string;
   clearPlexToken?: boolean;
   plexSectionIds?: string[];
-  lastfmApiKey?: string;
-  clearLastfmApiKey?: boolean;
   syncIntervalMinutes?: number;
 }
 

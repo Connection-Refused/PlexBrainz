@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS tracks (
   disc_number INTEGER,
   year INTEGER,
   thumb TEXT,
+  mbid TEXT,
   norm_artist TEXT NOT NULL,
   norm_album_artist TEXT NOT NULL,
   norm_title TEXT NOT NULL,
@@ -44,6 +45,9 @@ CREATE INDEX IF NOT EXISTS idx_tracks_album_loose
 
 CREATE INDEX IF NOT EXISTS idx_tracks_section
   ON tracks(section_id);
+
+CREATE INDEX IF NOT EXISTS idx_tracks_mbid
+  ON tracks(mbid);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
   title,
@@ -131,6 +135,15 @@ export class AppDatabase {
       this.db.exec('PRAGMA journal_mode = WAL;');
     }
     this.db.exec(SCHEMA_SQL);
+    this.ensureMigrations();
+  }
+
+  private ensureMigrations(): void {
+    const columns = this.db.prepare('PRAGMA table_info(tracks)').all() as Array<{ name: string }>;
+    if (!columns.some((col) => col.name === 'mbid')) {
+      this.db.exec('ALTER TABLE tracks ADD COLUMN mbid TEXT;');
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_mbid ON tracks(mbid);');
+    }
   }
 
   transaction<T>(fn: () => T): T {

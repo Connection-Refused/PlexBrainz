@@ -40,6 +40,10 @@ interface PlexDirectoryRaw {
   uuid?: string;
 }
 
+interface PlexGuidRaw {
+  id?: string;
+}
+
 interface PlexTrackRaw {
   ratingKey?: string | number;
   title?: string;
@@ -53,6 +57,29 @@ interface PlexTrackRaw {
   parentYear?: number | string;
   thumb?: string;
   parentThumb?: string;
+  guid?: string;
+  Guid?: PlexGuidRaw[];
+}
+
+const MBID_GUID_RE = /^mbid:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+function extractMbidFromPlexTrack(item: PlexTrackRaw): string | null {
+  if (Array.isArray(item.Guid)) {
+    for (const entry of item.Guid) {
+      if (typeof entry?.id !== 'string') continue;
+      const match = entry.id.trim().match(MBID_GUID_RE);
+      if (match?.[1]) {
+        return match[1].toLowerCase();
+      }
+    }
+  }
+  if (typeof item.guid === 'string') {
+    const match = item.guid.trim().match(MBID_GUID_RE);
+    if (match?.[1]) {
+      return match[1].toLowerCase();
+    }
+  }
+  return null;
 }
 
 interface PlexPlaylistRaw {
@@ -77,8 +104,8 @@ export class PlexClient {
 
   constructor(options: PlexClientOptions = {}) {
     this.fetchFn = options.fetchFn ?? globalThis.fetch;
-    this.clientIdentifier = options.clientIdentifier ?? 'plex-fm-playlist-builder';
-    this.productName = options.productName ?? 'Plex.FM';
+    this.clientIdentifier = options.clientIdentifier ?? 'plexbrainz-playlist-builder';
+    this.productName = options.productName ?? 'PlexBrainz';
     this.productVersion = options.productVersion ?? '1.0.0';
     this.pageSize = options.pageSize ?? 1000;
   }
@@ -221,7 +248,7 @@ export class PlexClient {
     let start = 0;
 
     while (true) {
-      const query = `/library/sections/${encodeURIComponent(sectionId)}/all?type=10&X-Plex-Container-Start=${start}&X-Plex-Container-Size=${this.pageSize}`;
+      const query = `/library/sections/${encodeURIComponent(sectionId)}/all?type=10&includeGuids=1&X-Plex-Container-Start=${start}&X-Plex-Container-Size=${this.pageSize}`;
       const payload = await this.requestJson<PlexMediaContainer<PlexTrackRaw>>(
         plexUrl,
         plexToken,
@@ -255,6 +282,7 @@ export class PlexClient {
           discNumber: item.parentIndex !== undefined ? Number(item.parentIndex) : null,
           year: yearNum !== null && Number.isFinite(yearNum) ? yearNum : null,
           thumb: item.thumb ? String(item.thumb) : item.parentThumb ? String(item.parentThumb) : null,
+          mbid: extractMbidFromPlexTrack(item),
         });
       }
 

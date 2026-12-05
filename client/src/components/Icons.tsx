@@ -10,7 +10,7 @@ export function PlexLogoIcon({ size = 28 }: { size?: number }) {
       width={size}
       height={size}
       viewBox="0 0 32 32"
-      aria-label="Plex.FM logo"
+      aria-label="PlexBrainz logo"
     >
       <rect width="32" height="32" rx="7" fill="#282A2D" stroke="#3A3F45" />
       <path d="M10 7h6.5l7.5 9-7.5 9H10l7.5-9L10 7z" fill="#E5A00D" />

@@ -1,7 +1,7 @@
 {
-  "name": "plex-fm",
+  "name": "plexbrainz",
   "version": "1.0.0",
-  "description": "Plex.FM — Sequential Last.fm music playlist builder for Plex Media Server",
+  "description": "PlexBrainz — Sequential ListenBrainz music playlist builder for Plex Media Server",
   "private": true,
   "type": "module",
   "engines": {

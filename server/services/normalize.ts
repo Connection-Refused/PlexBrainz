@@ -1,6 +1,6 @@
 /**
  * Track and artist text normalization utilities for reliable matching
- * between Last.fm track.getSimilar responses and local Plex music metadata.
+ * between ListenBrainz similar-recordings responses and local Plex music metadata.
  */
 
 const DIACRITICS_RE = /[\u0300-\u036f]/g;
@@ -9,7 +9,7 @@ const MULTI_SPACE_RE = /\s+/g;
 
 /**
  * Parenthetical or bracketed release/edition tags commonly appended in Plex
- * or Last.fm metadata that shouldn't block a match when exact matching misses.
+ * or ListenBrainz metadata that shouldn't block a match when exact matching misses.
  */
 const EDITION_TAG_RE =
   /\s*[\(\[]\s*(?:(?:feat\.?|ft\.?|featuring)\b[^)\]]*|(?:\d{4}\s*)?(?:remaster(?:ed)?|digital\s+remaster)(?:\s*\d{4})?[^)\]]*|(?:super\s+)?deluxe(?:\s+edition)?[^)\]]*|(?:expanded|anniversary|collector'?s|special|bonus)\s+(?:edition|version|track)[^)\]]*|bonus\s+track|radio\s+edit|single\s+version|album\s+version|original\s+(?:mix|version)|explicit|clean|mono|stereo)\s*[\)\]]/gi;
@@ -53,7 +53,7 @@ export function normalizeExact(input: string): string {
 
 /**
  * Strips edition/remaster/featuring noise from a track title while keeping
- * readable formatting (useful as a fallback query string for Last.fm).
+ * readable formatting (useful as a fallback query string for ListenBrainz recording search).
  */
 export function cleanTrackTitleForQuery(title: string): string {
   let cleaned = title.trim();

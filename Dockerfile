@@ -21,7 +21,7 @@ WORKDIR /app
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3001 \
-    DB_PATH=/app/data/plexfm.db
+    DB_PATH=/app/data/plexbrainz.db
 
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force

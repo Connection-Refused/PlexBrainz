@@ -86,7 +86,7 @@ export function App() {
       setLibraryStatus(loadedStatus);
       setPlaylists(loadedPlaylists);
     } catch (err) {
-      announceError(err instanceof Error ? err.message : 'Failed to load Plex.FM state.');
+      announceError(err instanceof Error ? err.message : 'Failed to load PlexBrainz state.');
     }
   }, [announceError]);
 
@@ -97,11 +97,11 @@ export function App() {
   // Keep page <title> descriptive per SPA accessibility guidance
   useEffect(() => {
     if (activePlaylist) {
-      document.title = `${activePlaylist.name} | Plex.FM`;
+      document.title = `${activePlaylist.name} | PlexBrainz`;
     } else if (building) {
-      document.title = `Building Playlist (${buildCurrent}/${buildTarget}) | Plex.FM`;
+      document.title = `Building Playlist (${buildCurrent}/${buildTarget}) | PlexBrainz`;
     } else {
-      document.title = 'Build Playlist | Plex.FM';
+      document.title = 'Build Playlist | PlexBrainz';
     }
   }, [activePlaylist, building, buildCurrent, buildTarget]);
 
@@ -188,7 +188,7 @@ export function App() {
 
       if (result.stopReason === 'dead_end') {
         announceSuccess(
-          `Built "${result.playlist.name}" with ${result.playlist.tracks.length} tracks (reached end of local Last.fm matches).`,
+          `Built "${result.playlist.name}" with ${result.playlist.tracks.length} tracks (reached end of local ListenBrainz matches).`,
         );
       } else if (result.stopReason === 'cancelled') {
         announceSuccess(
@@ -329,7 +329,7 @@ export function App() {
               <p className="page-subtitle">
                 {activePlaylist
                   ? 'Review, edit, and reorder your local SQLite draft, then sync it directly to Plex.'
-                  : 'Pick a seed track from your cached Plex library and chain similar songs sequentially via Last.fm.'}
+                  : 'Pick a seed track from your cached Plex library and chain similar songs sequentially via ListenBrainz.'}
               </p>
             </div>
           </div>
@@ -383,7 +383,6 @@ export function App() {
           ) : (
             <SeedSearch
               libraryTrackCount={libraryStatus?.totalTracks ?? 0}
-              hasLastfmKey={Boolean(settings?.hasLastfmApiKey)}
               building={building}
               onGenerate={(params) => void handleGeneratePlaylist(params)}
               onOpenSettings={() => setSettingsOpen(true)}
@@ -395,7 +394,7 @@ export function App() {
       </div>
 
       <footer className="app-footer">
-        <span>Plex.FM · Local SQLite music cache &amp; Last.fm sequential playlist chaining</span>
+        <span>PlexBrainz · Local SQLite music cache &amp; ListenBrainz sequential playlist chaining</span>
         <span>
           {libraryStatus?.syncIntervalMinutes
             ? `Auto-sync every ${libraryStatus.syncIntervalMinutes} min`

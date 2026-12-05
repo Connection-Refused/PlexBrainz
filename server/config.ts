@@ -8,7 +8,6 @@ export interface EnvDefaults {
   plexUrl: string;
   plexToken: string;
   plexSectionIds: string[];
-  lastfmApiKey: string;
   syncIntervalMinutes: number;
 }
 
@@ -31,7 +30,7 @@ export function loadEnvDefaults(env: NodeJS.ProcessEnv = process.env): EnvDefaul
   const portRaw = Number(env.PORT ?? 3001);
   const port = Number.isFinite(portRaw) && portRaw > 0 && portRaw <= 65535 ? Math.floor(portRaw) : 3001;
   const host = (env.HOST ?? '127.0.0.1').trim() || '127.0.0.1';
-  const dbPath = env.DB_PATH?.trim() || path.resolve(process.cwd(), 'data', 'plexfm.db');
+  const dbPath = env.DB_PATH?.trim() || path.resolve(process.cwd(), 'data', 'plexbrainz.db');
 
   return {
     port,
@@ -40,7 +39,6 @@ export function loadEnvDefaults(env: NodeJS.ProcessEnv = process.env): EnvDefaul
     plexUrl: normalizePlexUrl(env.PLEX_URL ?? ''),
     plexToken: (env.PLEX_TOKEN ?? '').trim(),
     plexSectionIds: parseSectionIds(env.PLEX_SECTION_IDS),
-    lastfmApiKey: (env.LASTFM_API_KEY ?? '').trim(),
     syncIntervalMinutes: parseSyncInterval(env.SYNC_INTERVAL_MINUTES, 60),
   };
 }
@@ -71,7 +69,6 @@ export function toPublicSettings(settings: AppSettings): PublicSettings {
     hasPlexToken: settings.plexToken.length > 0,
     plexMachineId: settings.plexMachineId,
     plexSectionIds: settings.plexSectionIds,
-    hasLastfmApiKey: settings.lastfmApiKey.length > 0,
     syncIntervalMinutes: settings.syncIntervalMinutes,
   };
 }

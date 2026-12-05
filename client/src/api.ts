@@ -168,7 +168,7 @@ export interface GenerateStreamResult {
 
 /**
  * Generates a playlist via SSE streaming so the UI displays real-time sequential
- * Last.fm chaining progress and supports cancellation while preserving local drafts.
+ * ListenBrainz chaining progress and supports cancellation while preserving local drafts.
  */
 export async function generatePlaylistStream(
   payload: GeneratePlaylistRequest,
