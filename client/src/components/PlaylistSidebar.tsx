@@ -1,11 +1,12 @@
 import type { PlaylistSummary } from '../../../shared/types';
-import { CheckCircleIcon, PlusIcon, SparkChainIcon, TrashIcon } from './Icons';
+import { CheckCircleIcon, DownloadCloudIcon, PlusIcon, SparkChainIcon, TrashIcon } from './Icons';
 
 interface PlaylistSidebarProps {
   playlists: PlaylistSummary[];
   activePlaylistId: number | null;
   onSelectPlaylist: (id: number) => void;
   onNewPlaylist: () => void;
+  onImportFromPlex: () => void;
   onDeletePlaylist: (playlist: PlaylistSummary) => void;
 }
 
@@ -42,16 +43,28 @@ export function PlaylistSidebar({
   activePlaylistId,
   onSelectPlaylist,
   onNewPlaylist,
+  onImportFromPlex,
   onDeletePlaylist,
 }: PlaylistSidebarProps) {
   return (
     <aside className="sidebar" aria-label="Saved playlists">
       <div className="sidebar-header">
         <h2 className="sidebar-title">Local Playlists</h2>
-        <button type="button" className="btn btn-primary btn-sm" onClick={onNewPlaylist}>
-          <PlusIcon size={15} />
-          <span>New</span>
-        </button>
+        <div className="sidebar-actions">
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={onImportFromPlex}
+            title="Import existing audio playlists from Plex"
+          >
+            <DownloadCloudIcon size={14} />
+            <span>Import</span>
+          </button>
+          <button type="button" className="btn btn-primary btn-sm" onClick={onNewPlaylist}>
+            <PlusIcon size={15} />
+            <span>New</span>
+          </button>
+        </div>
       </div>
 
       {playlists.length === 0 ? (

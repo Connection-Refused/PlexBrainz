@@ -1,6 +1,17 @@
+<p align="center">
+  <img src="client/public/logo.svg" alt="PlexBrainz logo" width="84" height="84" />
+</p>
+
 # PlexBrainz
 
 **PlexBrainz** is a self-hosted music playlist builder for [Plex Media Server](https://www.plex.tv/) that builds cohesive playlists using a **sequential ListenBrainz chaining algorithm** against a local SQLite mirror of your Plex music library.
+
+## Why PlexBrainz?
+
+- **No Plex Pass or Sonic Analysis required**: Unlike tools that depend on Plex's native Sonic Analysis vectors, PlexBrainz uses ListenBrainz Labs' free `similar-recordings` endpoint to discover track relationships.
+- **No external API keys or LLMs required**: Works out of the box with just your Plex URL and `X-Plex-Token`. ListenBrainz Labs lookups are unauthenticated, and no OpenAI, Gemini, or local LLM backend is needed.
+- **On-demand sequential chaining from any seed**: Instead of only mirroring static, pre-generated playlists (like ListenBrainz Weekly Jams), PlexBrainz walks track-to-track from any song in your library so every transition is grounded in the previous track.
+- **Library-first matching and local drafts**: Searches run against a local SQLite (`node:sqlite` + FTS5) cache of your Plex library with tiered MBID and normalized artist/title matching, so every track is one you already own. You can review, reorder, add, or remove tracks locally before pushing to Plex.
 
 ## How It Works
 

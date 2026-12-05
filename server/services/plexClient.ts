@@ -123,6 +123,54 @@ function extractMbidFromPlexItem(item: { guid?: string; Guid?: PlexGuidRaw[] }):
 interface PlexPlaylistRaw {
   ratingKey?: string | number;
   title?: string;
+  playlistType?: string;
+  smart?: boolean | number | string;
+  leafCount?: number | string;
+  duration?: number | string;
+  composite?: string;
+  thumb?: string;
+  updatedAt?: number | string;
+}
+
+export interface PlexPlaylistInfo {
+  plexPlaylistId: string;
+  title: string;
+  trackCount: number;
+  durationMs: number;
+  smart: boolean;
+  composite: string | null;
+  updatedAt: string | null;
+}
+
+export interface PlexPlaylistItemInfo {
+  ratingKey: string;
+  title: string;
+  artist: string;
+  album: string;
+  durationMs: number;
+  thumb: string | null;
+}
+
+function mapPlexPlaylistRaw(item: PlexPlaylistRaw): PlexPlaylistInfo | null {
+  if (item.ratingKey === undefined || item.ratingKey === null || !item.title) {
+    return null;
+  }
+  const updatedNum =
+    item.updatedAt !== undefined && item.updatedAt !== null ? Number(item.updatedAt) : NaN;
+  const updatedAt =
+    Number.isFinite(updatedNum) && updatedNum > 0
+      ? new Date(updatedNum * 1000).toISOString()
+      : null;
+
+  return {
+    plexPlaylistId: String(item.ratingKey),
+    title: String(item.title),
+    trackCount: Number(item.leafCount ?? 0) || 0,
+    durationMs: Number(item.duration ?? 0) || 0,
+    smart: item.smart === true || item.smart === 1 || item.smart === '1',
+    composite: item.composite ? String(item.composite) : item.thumb ? String(item.thumb) : null,
+    updatedAt,
+  };
 }
 
 export interface PlexClientOptions {
@@ -458,6 +506,113 @@ export class PlexClient {
   ): Promise<void> {
     const query = `/playlists/${encodeURIComponent(plexPlaylistId)}?title=${encodeURIComponent(title)}`;
     await this.requestJson<unknown>(plexUrl, plexToken, query, 'PUT', signal);
+  }
+
+  async deletePlaylist(
+    plexUrl: string,
+    plexToken: string,
+    plexPlaylistId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const query = `/playlists/${encodeURIComponent(plexPlaylistId)}`;
+    await this.requestJson<unknown>(plexUrl, plexToken, query, 'DELETE', signal);
+  }
+
+  async listAudioPlaylists(
+    plexUrl: string,
+    plexToken: string,
+    signal?: AbortSignal,
+  ): Promise<PlexPlaylistInfo[]> {
+    const query = '/playlists?type=15&playlistType=audio';
+    const payload = await this.requestJson<PlexMediaContainer<PlexPlaylistRaw>>(
+      plexUrl,
+      plexToken,
+      query,
+      'GET',
+      signal,
+    );
+    const items = payload.MediaContainer?.Metadata ?? [];
+    const results: PlexPlaylistInfo[] = [];
+    for (const item of items) {
+      if (item.playlistType && item.playlistType !== 'audio') continue;
+      const mapped = mapPlexPlaylistRaw(item);
+      if (mapped) {
+        results.push(mapped);
+      }
+    }
+    return results;
+  }
+
+  async getPlaylistDetails(
+    plexUrl: string,
+    plexToken: string,
+    plexPlaylistId: string,
+    signal?: AbortSignal,
+  ): Promise<PlexPlaylistInfo> {
+    const query = `/playlists/${encodeURIComponent(plexPlaylistId)}`;
+    const payload = await this.requestJson<PlexMediaContainer<PlexPlaylistRaw>>(
+      plexUrl,
+      plexToken,
+      query,
+      'GET',
+      signal,
+    );
+    const item = payload.MediaContainer?.Metadata?.[0];
+    const mapped = item ? mapPlexPlaylistRaw(item) : null;
+    if (!mapped) {
+      throw new PlexClientError(`Plex playlist ${plexPlaylistId} was not found.`, 404);
+    }
+    return mapped;
+  }
+
+  async getPlaylistItems(
+    plexUrl: string,
+    plexToken: string,
+    plexPlaylistId: string,
+    signal?: AbortSignal,
+  ): Promise<PlexPlaylistItemInfo[]> {
+    const collected: PlexPlaylistItemInfo[] = [];
+    let start = 0;
+
+    while (true) {
+      const query = `/playlists/${encodeURIComponent(plexPlaylistId)}/items?X-Plex-Container-Start=${start}&X-Plex-Container-Size=${this.pageSize}`;
+      const payload = await this.requestJson<PlexMediaContainer<PlexTrackRaw>>(
+        plexUrl,
+        plexToken,
+        query,
+        'GET',
+        signal,
+      );
+
+      const mc = payload.MediaContainer;
+      const metadata = mc?.Metadata ?? [];
+      if (metadata.length === 0) {
+        break;
+      }
+
+      for (const item of metadata) {
+        if (item.ratingKey === undefined || item.ratingKey === null) continue;
+        collected.push({
+          ratingKey: String(item.ratingKey),
+          title: item.title ? String(item.title) : 'Unknown Track',
+          artist: String(item.originalTitle || item.grandparentTitle || 'Unknown Artist'),
+          album: item.parentTitle ? String(item.parentTitle) : '',
+          durationMs: Number(item.duration ?? 0) || 0,
+          thumb: item.thumb ? String(item.thumb) : item.parentThumb ? String(item.parentThumb) : null,
+        });
+      }
+
+      start += metadata.length;
+      const totalSize = mc?.totalSize !== undefined ? Number(mc.totalSize) : undefined;
+      if (totalSize !== undefined && start >= totalSize) {
+        break;
+      }
+      if (totalSize === undefined && metadata.length < this.pageSize) {
+        break;
+      }
+    }
+
+    return collected;
   }
 
   async fetchArtwork(

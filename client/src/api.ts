@@ -1,12 +1,15 @@
 import type {
   AppVersionInfo,
+  BulkImportPlexPlaylistsResult,
   ChainStepEvent,
   GeneratePlaylistRequest,
+  ImportPlexPlaylistResult,
   LibraryStatus,
   LibraryTrack,
   LogEntry,
   PlaylistDetail,
   PlaylistSummary,
+  PlexAudioPlaylistSummary,
   PlexMusicSection,
   PlexTestResult,
   PublicSettings,
@@ -14,10 +17,29 @@ import type {
   UpdateSettingsPayload,
 } from '../../shared/types';
 
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function parseJsonResponse<T>(response: Response): Promise<T> {
-  const data = (await response.json().catch(() => ({}))) as T & { error?: string };
+  const data = (await response.json().catch(() => ({}))) as T & {
+    error?: string;
+    code?: string;
+  };
   if (!response.ok) {
-    throw new Error(data.error || `Request failed (HTTP ${response.status})`);
+    throw new ApiError(
+      data.error || `Request failed (HTTP ${response.status})`,
+      response.status,
+      data.code,
+    );
   }
   return data;
 }
@@ -122,9 +144,13 @@ export async function renamePlaylistApi(id: number, name: string): Promise<Playl
   return data.playlist;
 }
 
-export async function deletePlaylistApi(id: number): Promise<void> {
-  const res = await fetch(`/api/playlists/${id}`, { method: 'DELETE' });
-  await parseJsonResponse<{ deleted: boolean }>(res);
+export async function deletePlaylistApi(
+  id: number,
+  deleteFromPlex = false,
+): Promise<{ deleted: boolean; deletedFromPlex: boolean }> {
+  const qs = deleteFromPlex ? '?deleteFromPlex=1' : '';
+  const res = await fetch(`/api/playlists/${id}${qs}`, { method: 'DELETE' });
+  return parseJsonResponse<{ deleted: boolean; deletedFromPlex: boolean }>(res);
 }
 
 export async function addTrackToPlaylistApi(
@@ -173,6 +199,46 @@ export async function syncPlaylistToPlexApi(playlistId: number): Promise<{
 }> {
   const res = await fetch(`/api/playlists/${playlistId}/sync`, { method: 'POST' });
   return parseJsonResponse(res);
+}
+
+export async function fetchPlexPlaylists(): Promise<PlexAudioPlaylistSummary[]> {
+  const res = await fetch('/api/playlists/plex');
+  const data = await parseJsonResponse<{ playlists: PlexAudioPlaylistSummary[] }>(res);
+  return data.playlists;
+}
+
+export async function importPlexPlaylistApi(
+  plexPlaylistId: string,
+): Promise<ImportPlexPlaylistResult> {
+  const res = await fetch('/api/playlists/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ plexPlaylistId }),
+  });
+  return parseJsonResponse<ImportPlexPlaylistResult>(res);
+}
+
+export async function importPlexPlaylistsBatchApi(
+  plexPlaylistIds: string[],
+): Promise<BulkImportPlexPlaylistsResult> {
+  const res = await fetch('/api/playlists/import-batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ plexPlaylistIds }),
+  });
+  return parseJsonResponse<BulkImportPlexPlaylistsResult>(res);
+}
+
+export async function pullPlexPlaylistApi(
+  playlistId: number,
+  overwrite = false,
+): Promise<ImportPlexPlaylistResult> {
+  const res = await fetch(`/api/playlists/${playlistId}/pull`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ overwrite }),
+  });
+  return parseJsonResponse<ImportPlexPlaylistResult>(res);
 }
 
 export interface GenerateStreamResult {

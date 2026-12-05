@@ -160,3 +160,38 @@ export interface LogEntry {
   message: string;
   detail?: string;
 }
+
+export interface PlexAudioPlaylistSummary {
+  plexPlaylistId: string;
+  title: string;
+  trackCount: number;
+  durationMs: number;
+  smart: boolean;
+  composite: string | null;
+  updatedAt: string | null;
+  localPlaylistId: number | null;
+  localStatus: PlaylistStatus | null;
+}
+
+export interface ImportPlexPlaylistResult {
+  playlist: PlaylistDetail;
+  totalTracks: number;
+  matchedInCache: number;
+  unmatchedCount: number;
+}
+
+export interface BulkImportPlexPlaylistItemResult {
+  plexPlaylistId: string;
+  ok: boolean;
+  playlist?: PlaylistDetail;
+  totalTracks?: number;
+  matchedInCache?: number;
+  unmatchedCount?: number;
+  error?: string;
+}
+
+export interface BulkImportPlexPlaylistsResult {
+  imported: ImportPlexPlaylistResult[];
+  failed: Array<{ plexPlaylistId: string; error: string }>;
+  results: BulkImportPlexPlaylistItemResult[];
+}

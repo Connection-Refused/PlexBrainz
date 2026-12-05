@@ -9,6 +9,7 @@ import type {
   UpdateSettingsPayload,
 } from '../../shared/types';
 import {
+  ApiError,
   addTrackToPlaylistApi,
   deletePlaylistApi,
   fetchAppVersion,
@@ -17,6 +18,9 @@ import {
   fetchPlaylists,
   fetchSettings,
   generatePlaylistStream,
+  importPlexPlaylistApi,
+  importPlexPlaylistsBatchApi,
+  pullPlexPlaylistApi,
   removeTrackFromPlaylistApi,
   renamePlaylistApi,
   reorderPlaylistTracksApi,
@@ -27,6 +31,8 @@ import {
 import { ChainProgress } from './components/ChainProgress';
 import { Header } from './components/Header';
 import { AlertIcon, CheckCircleIcon } from './components/Icons';
+import { DeletePlaylistDialog } from './components/DeletePlaylistDialog';
+import { ImportPlexPlaylistDialog } from './components/ImportPlexPlaylistDialog';
 import { LiveAnnouncer } from './components/LiveAnnouncer';
 import { PlaylistEditor } from './components/PlaylistEditor';
 import { PlaylistSidebar } from './components/PlaylistSidebar';
@@ -48,8 +54,11 @@ export function App() {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [playlistToDelete, setPlaylistToDelete] = useState<PlaylistSummary | null>(null);
   const [syncingLibrary, setSyncingLibrary] = useState(false);
   const [syncingPlaylist, setSyncingPlaylist] = useState(false);
+  const [pullingPlaylist, setPullingPlaylist] = useState(false);
 
   const [building, setBuilding] = useState(false);
   const [buildTarget, setBuildTarget] = useState(20);
@@ -153,16 +162,23 @@ export function App() {
     }
   };
 
-  const handleDeletePlaylist = async (playlist: PlaylistSummary) => {
-    try {
-      await deletePlaylistApi(playlist.id);
-      setPlaylists((prev) => prev.filter((p) => p.id !== playlist.id));
-      if (activePlaylist?.id === playlist.id) {
-        setActivePlaylist(null);
-      }
+  const handleConfirmDeletePlaylist = async (
+    playlist: PlaylistSummary,
+    deleteFromPlex: boolean,
+  ) => {
+    const res = await deletePlaylistApi(playlist.id, deleteFromPlex);
+    setPlaylists((prev) => prev.filter((p) => p.id !== playlist.id));
+    if (activePlaylist?.id === playlist.id) {
+      setActivePlaylist(null);
+    }
+    if (res.deletedFromPlex) {
+      announceSuccess(`Deleted "${playlist.name}" from PlexBrainz and Plex.`);
+    } else if (deleteFromPlex && playlist.plexPlaylistId) {
+      announceSuccess(
+        `Deleted local playlist "${playlist.name}" (it was already missing on Plex).`,
+      );
+    } else {
       announceSuccess(`Deleted local playlist "${playlist.name}".`);
-    } catch (err) {
-      announceError(err instanceof Error ? err.message : 'Failed to delete playlist.');
     }
   };
 
@@ -303,6 +319,71 @@ export function App() {
     }
   };
 
+  const handleImportPlexPlaylist = async (plexPlaylistId: string) => {
+    setBanner(null);
+    const result = await importPlexPlaylistApi(plexPlaylistId);
+    await refreshSidebarLists(result.playlist);
+    const note =
+      result.unmatchedCount > 0
+        ? ` (${result.matchedInCache} matched in local cache, ${result.unmatchedCount} imported from Plex metadata).`
+        : '.';
+    announceSuccess(
+      `Imported "${result.playlist.name}" (${result.totalTracks} tracks)${note}`,
+    );
+  };
+
+  const handleImportPlexPlaylistsBatch = async (plexPlaylistIds: string[]) => {
+    setBanner(null);
+    const result = await importPlexPlaylistsBatchApi(plexPlaylistIds);
+    const updatedList = await fetchPlaylists();
+    setPlaylists(updatedList);
+    const firstImported = result.imported[0]?.playlist;
+    if (firstImported) {
+      setActivePlaylist(firstImported);
+    }
+    if (result.imported.length > 0) {
+      const totalTracks = result.imported.reduce((sum, item) => sum + item.totalTracks, 0);
+      const suffix =
+        result.failed.length > 0 ? ` (${result.failed.length} failed).` : '.';
+      announceSuccess(
+        `Imported ${result.imported.length} ${result.imported.length === 1 ? 'playlist' : 'playlists'} from Plex (${totalTracks} total tracks)${suffix}`,
+      );
+    }
+    return result;
+  };
+
+  const handlePullPlexPlaylist = async () => {
+    if (!activePlaylist) return;
+    setPullingPlaylist(true);
+    setBanner(null);
+    try {
+      let result;
+      try {
+        result = await pullPlexPlaylistApi(activePlaylist.id, false);
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'LOCAL_CHANGES_CONFLICT') {
+          const confirmed = window.confirm(
+            `"${activePlaylist.name}" has unsynced local changes. Refreshing from Plex will overwrite your local edits. Continue?`,
+          );
+          if (!confirmed) {
+            return;
+          }
+          result = await pullPlexPlaylistApi(activePlaylist.id, true);
+        } else {
+          throw err;
+        }
+      }
+      await refreshSidebarLists(result.playlist);
+      announceSuccess(
+        `Refreshed "${result.playlist.name}" from Plex (${result.totalTracks} tracks).`,
+      );
+    } catch (err) {
+      announceError(err instanceof Error ? err.message : 'Failed to refresh playlist from Plex.');
+    } finally {
+      setPullingPlaylist(false);
+    }
+  };
+
   return (
     <div className="app-shell">
       <a href="#main-content" className="skip-link visually-hidden">
@@ -327,7 +408,8 @@ export function App() {
             setActivePlaylist(null);
             setBanner(null);
           }}
-          onDeletePlaylist={(pl) => void handleDeletePlaylist(pl)}
+          onImportFromPlex={() => setImportOpen(true)}
+          onDeletePlaylist={(pl) => setPlaylistToDelete(pl)}
         />
 
         <main className="main-content">
@@ -380,11 +462,13 @@ export function App() {
             <PlaylistEditor
               playlist={activePlaylist}
               syncingToPlex={syncingPlaylist}
+              pullingFromPlex={pullingPlaylist}
               onRename={handleRenamePlaylist}
               onMoveTrack={handleMoveTrack}
               onRemoveTrack={handleRemoveTrack}
               onAddTrack={handleAddTrack}
               onSyncToPlex={handleSyncPlaylistToPlex}
+              onPullFromPlex={handlePullPlexPlaylist}
               onNewChain={() => {
                 setActivePlaylist(null);
                 setBanner(null);
@@ -449,6 +533,20 @@ export function App() {
       />
 
       <LogsDialog open={logsOpen} onClose={() => setLogsOpen(false)} />
+
+      <ImportPlexPlaylistDialog
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        onImport={handleImportPlexPlaylist}
+        onImportBatch={handleImportPlexPlaylistsBatch}
+        onOpenExisting={(localId) => void handleSelectPlaylist(localId)}
+      />
+
+      <DeletePlaylistDialog
+        playlist={playlistToDelete}
+        onClose={() => setPlaylistToDelete(null)}
+        onConfirm={handleConfirmDeletePlaylist}
+      />
 
       <LiveAnnouncer
         politeMessage={politeAnnouncement}

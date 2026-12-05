@@ -75,6 +75,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   );
   const playlistSync = new PlaylistSyncService(settingsRepo, playlistRepo, plexClient, {
     chunkSize: options.playlistSyncChunkSize ?? 50,
+    trackRepo,
   });
   const versionCheck = new VersionCheckService({ fetchFn: options.fetchFn });
 

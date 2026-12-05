@@ -6,6 +6,7 @@ import {
   ArrowDownIcon,
   ArrowUpIcon,
   CheckCircleIcon,
+  DownloadCloudIcon,
   PlusIcon,
   SparkChainIcon,
   TrashIcon,
@@ -16,11 +17,13 @@ import { TrackArt } from './TrackArt';
 interface PlaylistEditorProps {
   playlist: PlaylistDetail;
   syncingToPlex: boolean;
+  pullingFromPlex: boolean;
   onRename: (name: string) => Promise<void>;
   onMoveTrack: (index: number, direction: -1 | 1) => Promise<void>;
   onRemoveTrack: (trackId: number) => Promise<void>;
   onAddTrack: (ratingKey: string) => Promise<void>;
   onSyncToPlex: () => Promise<void>;
+  onPullFromPlex: () => Promise<void>;
   onNewChain: () => void;
 }
 
@@ -42,11 +45,13 @@ function describeStopReason(reason: PlaylistDetail['stopReason']): string | null
 export function PlaylistEditor({
   playlist,
   syncingToPlex,
+  pullingFromPlex,
   onRename,
   onMoveTrack,
   onRemoveTrack,
   onAddTrack,
   onSyncToPlex,
+  onPullFromPlex,
   onNewChain,
 }: PlaylistEditorProps) {
   const [nameInput, setNameInput] = useState(playlist.name);
@@ -179,7 +184,7 @@ export function PlaylistEditor({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={syncingToPlex || playlist.tracks.length === 0}
+            disabled={syncingToPlex || pullingFromPlex || playlist.tracks.length === 0}
             onClick={() => void onSyncToPlex()}
           >
             <UploadCloudIcon size={16} />
@@ -191,6 +196,19 @@ export function PlaylistEditor({
                   : 'Sync to Plex'}
             </span>
           </button>
+
+          {playlist.plexPlaylistId && (
+            <button
+              type="button"
+              className="btn"
+              disabled={syncingToPlex || pullingFromPlex}
+              onClick={() => void onPullFromPlex()}
+              title="Pull latest tracks and title from Plex"
+            >
+              <DownloadCloudIcon size={16} />
+              <span>{pullingFromPlex ? 'Refreshing…' : 'Refresh from Plex'}</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -313,7 +331,11 @@ export function PlaylistEditor({
             </thead>
             <tbody>
               {playlist.tracks.map((track, idx) => {
-                const isSeed = idx === 0 && track.sourceSeedRatingKey === null && track.matchScore === null;
+                const isSeed =
+                  playlist.seedRatingKey !== null &&
+                  idx === 0 &&
+                  track.sourceSeedRatingKey === null &&
+                  track.matchScore === null;
                 return (
                   <tr key={track.id}>
                     <td data-label="#" className="num-col">
