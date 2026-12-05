@@ -1,9 +1,9 @@
 services:
   plexfm:
+    image: ghcr.io/connection-refused/plex.fm:latest
     build:
       context: .
       dockerfile: Dockerfile
-    image: plex-fm:latest
     container_name: plex-fm
     restart: unless-stopped
     ports:

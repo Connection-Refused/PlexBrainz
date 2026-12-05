@@ -70,17 +70,17 @@ The production server serves both the API and the compiled frontend bundle from 
 
 ### 5. Docker Deployment
 
-Plex.FM includes a multi-stage [Dockerfile](Dockerfile) and [compose.yaml](compose.yaml) that run as the non-root `node` user (`UID 1000`) and persist the SQLite database in `/app/data`.
+Plex.FM includes a multi-stage [Dockerfile](Dockerfile) and [compose.yaml](compose.yaml) that run as the non-root `node` user (`UID 1000`) and persist the SQLite database in `/app/data`. Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images are published to GitHub Container Registry on every release:
 
 ```bash
-# Build and start with Docker Compose
-docker compose up -d --build
+# Pull the prebuilt image and start with Docker Compose
+docker compose up -d
 ```
 
-Or build and run directly with Docker:
+Or pull and run directly with Docker:
 
 ```bash
-docker build -t plex-fm:latest .
+docker pull ghcr.io/connection-refused/plex.fm:latest
 docker run -d \
   --name plex-fm \
   --restart unless-stopped \
@@ -89,7 +89,7 @@ docker run -d \
   -e PLEX_URL="http://192.168.1.10:32400" \
   -e PLEX_TOKEN="your_plex_token" \
   -e LASTFM_API_KEY="your_lastfm_api_key" \
-  plex-fm:latest
+  ghcr.io/connection-refused/plex.fm:latest
 ```
 
 > **Note on bind mounts & security**: Ensure the host `./data` directory is writable by `UID 1000` (`node`). Because the container binds to `0.0.0.0:3001` and Plex.FM does not include built-in user authentication, keep it on a trusted LAN/VPN or behind an authenticated reverse proxy rather than exposing port `3001` directly to the internet.
