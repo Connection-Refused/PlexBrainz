@@ -7,8 +7,13 @@ import {
 } from './normalize.js';
 
 const LISTENBRAINZ_LABS_BASE = 'https://labs.api.listenbrainz.org';
+const MUSICBRAINZ_WS_BASE = 'https://musicbrainz.org/ws/2';
 export const DEFAULT_SIMILAR_RECORDINGS_ALGORITHM =
   'session_based_days_7500_session_300_contribution_5_threshold_15_limit_50_skip_30_top_n_listeners_1000';
+export const DEFAULT_MLHD_SIMILAR_RECORDINGS_ALGORITHM =
+  'session_based_mlhd_session_300_contribution_5_threshold_15_limit_50_skip_30';
+export const DEFAULT_SIMILAR_ARTISTS_ALGORITHM =
+  'session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30';
 
 export interface ListenBrainzSimilarTrack {
   name: string;
@@ -17,6 +22,13 @@ export interface ListenBrainzSimilarTrack {
   score: number;
   mbid: string;
   releaseName?: string;
+}
+
+export interface ListenBrainzSimilarArtist {
+  name: string;
+  mbid: string;
+  score: number;
+  match: number;
 }
 
 export class ListenBrainzClientError extends Error {
@@ -47,10 +59,27 @@ interface SimilarRecordingRaw {
   score?: number | string;
 }
 
+interface SimilarArtistRaw {
+  artist_mbid?: string;
+  name?: string;
+  score?: number | string;
+}
+
+interface MusicBrainzArtistSearchRaw {
+  artists?: Array<{
+    id?: string;
+    name?: string;
+    score?: number;
+  }>;
+}
+
 export interface ListenBrainzClientOptions {
   fetchFn?: FetchLike;
   baseUrl?: string;
+  musicBrainzBaseUrl?: string;
   algorithm?: string;
+  mlhdAlgorithm?: string;
+  similarArtistsAlgorithm?: string;
   maxRetries?: number;
   retryBaseDelayMs?: number;
 }
@@ -117,14 +146,21 @@ function scoreRecordingCandidate(
 export class ListenBrainzClient {
   private readonly fetchFn: FetchLike;
   private readonly baseUrl: string;
+  private readonly musicBrainzBaseUrl: string;
   private readonly algorithm: string;
+  private readonly mlhdAlgorithm: string;
+  private readonly similarArtistsAlgorithm: string;
   private readonly maxRetries: number;
   private readonly retryBaseDelayMs: number;
 
   constructor(options: ListenBrainzClientOptions = {}) {
     this.fetchFn = options.fetchFn ?? globalThis.fetch;
     this.baseUrl = (options.baseUrl ?? LISTENBRAINZ_LABS_BASE).replace(/\/+$/, '');
+    this.musicBrainzBaseUrl = (options.musicBrainzBaseUrl ?? MUSICBRAINZ_WS_BASE).replace(/\/+$/, '');
     this.algorithm = options.algorithm ?? DEFAULT_SIMILAR_RECORDINGS_ALGORITHM;
+    this.mlhdAlgorithm = options.mlhdAlgorithm ?? DEFAULT_MLHD_SIMILAR_RECORDINGS_ALGORITHM;
+    this.similarArtistsAlgorithm =
+      options.similarArtistsAlgorithm ?? DEFAULT_SIMILAR_ARTISTS_ALGORITHM;
     this.maxRetries = options.maxRetries ?? 2;
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? 400;
   }
@@ -255,28 +291,10 @@ export class ListenBrainzClient {
     return null;
   }
 
-  async getSimilarTracks(params: {
-    mbid: string;
-    limit?: number;
-    algorithm?: string;
-    signal?: AbortSignal;
-  }): Promise<ListenBrainzSimilarTrack[]> {
-    const mbid = params.mbid.trim().toLowerCase();
-    if (!mbid) {
-      return [];
-    }
-
-    const raw = await this.postLabsJson<SimilarRecordingRaw>(
-      '/similar-recordings/json',
-      [
-        {
-          recording_mbids: [mbid],
-          algorithm: params.algorithm ?? this.algorithm,
-        },
-      ],
-      params.signal,
-    );
-
+  private parseSimilarRecordings(
+    raw: SimilarRecordingRaw[],
+    limit?: number,
+  ): ListenBrainzSimilarTrack[] {
     const parsed: Array<{
       name: string;
       artist: string;
@@ -304,11 +322,159 @@ export class ListenBrainzClient {
     }
 
     const maxScore = parsed.reduce((max, item) => (item.score > max ? item.score : max), 0);
-    const limit = params.limit && params.limit > 0 ? params.limit : parsed.length;
+    const sliceLimit = limit && limit > 0 ? limit : parsed.length;
 
-    return parsed.slice(0, limit).map((item) => ({
+    return parsed.slice(0, sliceLimit).map((item) => ({
       ...item,
       match: maxScore > 0 ? Math.min(1, Math.max(0, item.score / maxScore)) : 0,
     }));
+  }
+
+  async getSimilarTracks(params: {
+    mbid: string;
+    limit?: number;
+    algorithm?: string;
+    signal?: AbortSignal;
+  }): Promise<ListenBrainzSimilarTrack[]> {
+    const mbid = params.mbid.trim().toLowerCase();
+    if (!mbid) {
+      return [];
+    }
+
+    const raw = await this.postLabsJson<SimilarRecordingRaw>(
+      '/similar-recordings/json',
+      [
+        {
+          recording_mbids: [mbid],
+          algorithm: params.algorithm ?? this.algorithm,
+        },
+      ],
+      params.signal,
+    );
+
+    return this.parseSimilarRecordings(raw, params.limit);
+  }
+
+  async getMlhdSimilarTracks(params: {
+    mbid: string;
+    limit?: number;
+    algorithm?: string;
+    signal?: AbortSignal;
+  }): Promise<ListenBrainzSimilarTrack[]> {
+    const mbid = params.mbid.trim().toLowerCase();
+    if (!mbid) {
+      return [];
+    }
+
+    const raw = await this.postLabsJson<SimilarRecordingRaw>(
+      '/mlhd-similar-recordings/json',
+      [
+        {
+          recording_mbids: [mbid],
+          algorithm: params.algorithm ?? this.mlhdAlgorithm,
+        },
+      ],
+      params.signal,
+    );
+
+    return this.parseSimilarRecordings(raw, params.limit);
+  }
+
+  async getSimilarArtists(params: {
+    artistMbid: string;
+    limit?: number;
+    algorithm?: string;
+    signal?: AbortSignal;
+  }): Promise<ListenBrainzSimilarArtist[]> {
+    const artistMbid = params.artistMbid.trim().toLowerCase();
+    if (!artistMbid) {
+      return [];
+    }
+
+    const raw = await this.postLabsJson<SimilarArtistRaw>(
+      '/similar-artists/json',
+      [
+        {
+          artist_mbids: [artistMbid],
+          algorithm: params.algorithm ?? this.similarArtistsAlgorithm,
+        },
+      ],
+      params.signal,
+    );
+
+    const parsed: Array<{ name: string; mbid: string; score: number }> = [];
+    for (const item of raw) {
+      const name = typeof item.name === 'string' ? item.name.trim() : '';
+      const mbid = typeof item.artist_mbid === 'string' ? item.artist_mbid.trim().toLowerCase() : '';
+      if (!name || !mbid) continue;
+      const scoreVal = Number(item.score ?? 0);
+      parsed.push({
+        name,
+        mbid,
+        score: Number.isFinite(scoreVal) ? scoreVal : 0,
+      });
+    }
+
+    const maxScore = parsed.reduce((max, item) => (item.score > max ? item.score : max), 0);
+    const sliceLimit = params.limit && params.limit > 0 ? params.limit : parsed.length;
+
+    return parsed.slice(0, sliceLimit).map((item) => ({
+      ...item,
+      match: maxScore > 0 ? Math.min(1, Math.max(0, item.score / maxScore)) : 0,
+    }));
+  }
+
+  async resolveArtistMbid(params: {
+    artist: string;
+    signal?: AbortSignal;
+  }): Promise<string | null> {
+    const artist = params.artist.trim();
+    if (!artist) return null;
+
+    const escaped = artist.replace(/"/g, '\\"');
+    const url = `${this.musicBrainzBaseUrl}/artist/?query=${encodeURIComponent(`artist:"${escaped}"`)}&fmt=json&limit=5`;
+
+    let response: Response;
+    try {
+      response = await this.fetchFn(url, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'PlexBrainz/1.0.3 (https://github.com/Connection-Refused/PlexBrainz)',
+        },
+        signal: params.signal,
+      });
+    } catch {
+      return null;
+    }
+
+    if (!response.ok) {
+      return null;
+    }
+
+    let data: MusicBrainzArtistSearchRaw;
+    try {
+      data = (await response.json()) as MusicBrainzArtistSearchRaw;
+    } catch {
+      return null;
+    }
+
+    const candidates = data.artists ?? [];
+    const exactTarget = normalizeExact(artist);
+    const looseTarget = normalizeLooseArtist(artist);
+
+    for (const cand of candidates) {
+      if (!cand.id || !cand.name) continue;
+      if (normalizeExact(cand.name) === exactTarget) {
+        return cand.id.trim().toLowerCase();
+      }
+    }
+    for (const cand of candidates) {
+      if (!cand.id || !cand.name) continue;
+      if (normalizeLooseArtist(cand.name) === looseTarget) {
+        return cand.id.trim().toLowerCase();
+      }
+    }
+    return candidates[0]?.id?.trim().toLowerCase() ?? null;
   }
 }

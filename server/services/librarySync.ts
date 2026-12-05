@@ -1,7 +1,8 @@
 import type { SettingsRepo } from '../db/settingsRepo.js';
 import type { TrackRepo, UpsertTrackInput } from '../db/trackRepo.js';
-import type { PlexClient } from './plexClient.js';
+import type { PlexArtistMetadata, PlexClient } from './plexClient.js';
 import type { LogBuffer } from './logBuffer.js';
+import { normalizeExact } from './normalize.js';
 import type { LibraryStatus, SyncRunRecord } from '../../shared/types.js';
 
 export interface LibrarySyncOptions {
@@ -153,7 +154,31 @@ export class LibrarySyncService {
 
       const allTracks: UpsertTrackInput[] = [];
       for (const section of targetSections) {
-        this.logger?.info('library-sync', `Fetching tracks from section "${section.title}" (ID ${section.key})...`);
+        this.logger?.info('library-sync', `Fetching artists & tracks from section "${section.title}" (ID ${section.key})...`);
+
+        const artistByKey = new Map<string, PlexArtistMetadata>();
+        const artistByName = new Map<string, PlexArtistMetadata>();
+        try {
+          const artists = await this.plexClient.getSectionArtists(
+            settings.plexUrl,
+            settings.plexToken,
+            section.key,
+            signal,
+          );
+          for (const artist of artists) {
+            artistByKey.set(artist.ratingKey, artist);
+            const norm = normalizeExact(artist.title);
+            if (norm && !artistByName.has(norm)) {
+              artistByName.set(norm, artist);
+            }
+          }
+        } catch (err) {
+          this.logger?.warn(
+            'library-sync',
+            `Artist metadata fetch skipped for "${section.title}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+
         const sectionTracks = await this.plexClient.getSectionTracks(
           settings.plexUrl,
           settings.plexToken,
@@ -165,6 +190,17 @@ export class LibrarySyncService {
           `Fetched ${sectionTracks.length.toLocaleString()} tracks from "${section.title}"`,
         );
         for (const track of sectionTracks) {
+          const artistMeta =
+            (track.grandparentRatingKey ? artistByKey.get(track.grandparentRatingKey) : undefined) ??
+            artistByName.get(normalizeExact(track.albumArtist)) ??
+            artistByName.get(normalizeExact(track.artist));
+
+          if (artistMeta) {
+            track.artistMbid = track.artistMbid ?? artistMeta.mbid;
+            track.genres = [...(track.genres ?? []), ...artistMeta.genres];
+            track.styles = [...(track.styles ?? []), ...artistMeta.styles];
+            track.moods = [...(track.moods ?? []), ...artistMeta.moods];
+          }
           allTracks.push(track);
         }
       }

@@ -58,7 +58,26 @@ describe('SQLite Library Caching & Sync Scheduler', () => {
         }
 
         if (url.pathname === '/library/sections/2/all') {
-          assert.equal(url.searchParams.get('type'), '10');
+          const typeParam = url.searchParams.get('type');
+          if (typeParam === '8') {
+            return jsonResponse({
+              MediaContainer: {
+                totalSize: 1,
+                size: 1,
+                Metadata: [
+                  {
+                    ratingKey: 'artist-daft',
+                    title: 'Daft Punk',
+                    Guid: [{ id: 'mbid://056e4f3e-d505-4dad-8ec1-d04f521cbb56' }],
+                    Genre: [{ tag: 'Electronic' }, { tag: 'French House' }],
+                    Style: [{ tag: 'House' }],
+                    Mood: [{ tag: 'Energetic' }],
+                  },
+                ],
+              },
+            });
+          }
+          assert.equal(typeParam, '10');
           const start = Number(url.searchParams.get('X-Plex-Container-Start') ?? 0);
           if (syncPass === 1) {
             // Two pages (pageSize = 2)
@@ -176,6 +195,13 @@ describe('SQLite Library Caching & Sync Scheduler', () => {
       const ostTrack = trackRepo.getByRatingKey('601');
       assert.equal(ostTrack?.artist, 'Hans Zimmer');
       assert.equal(ostTrack?.albumArtist, 'Various Artists');
+
+      // Artist metadata (MBID, genres, styles, moods) enriched onto tracks
+      const daftTrack = trackRepo.getByRatingKey('501');
+      assert.equal(daftTrack?.artistMbid, '056e4f3e-d505-4dad-8ec1-d04f521cbb56');
+      assert.deepEqual(daftTrack?.genres, ['Electronic', 'French House']);
+      assert.deepEqual(daftTrack?.styles, ['House']);
+      assert.deepEqual(daftTrack?.moods, ['Energetic']);
 
       // FTS5 search works cleanly
       const searchRes = trackRepo.searchTracks('Daft');

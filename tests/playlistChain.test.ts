@@ -431,4 +431,152 @@ describe('Sequential ListenBrainz Chaining Algorithm', () => {
       database.close();
     }
   });
+
+  it('falls back to MLHD similar recordings, similar artists, and local Plex metadata when session similar-recordings misses', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+
+      trackRepo.syncLibrarySnapshot([
+        {
+          ...makeTrack('1', 'Daft Punk', 'Digital Love', 'Discovery', 'mbid-digital-love'),
+          artistMbid: 'artist-mbid-daft',
+          genres: ['Electronic', 'French House'],
+          styles: ['House'],
+          moods: ['Upbeat'],
+          year: 2001,
+        },
+        {
+          ...makeTrack('2', 'Cassius', '1999', '1999', 'mbid-cassius-1999'),
+          artistMbid: 'artist-mbid-cassius',
+          genres: ['Electronic', 'French House'],
+          year: 1999,
+        },
+        {
+          ...makeTrack('3', 'Modjo', 'Lady (Hear Me Tonight)', 'Modjo', 'mbid-modjo-lady'),
+          artistMbid: 'artist-mbid-modjo',
+          genres: ['Electronic', 'French House'],
+          year: 2000,
+        },
+        {
+          ...makeTrack('4', 'Stardust', 'Music Sounds Better with You', 'Single', null),
+          genres: ['Electronic', 'French House'],
+          styles: ['House'],
+          moods: ['Upbeat'],
+          year: 1998,
+        },
+      ]);
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString());
+
+        if (url.pathname === '/similar-recordings/json') {
+          // Session-based similar-recordings returns nothing
+          return jsonResponse([]);
+        }
+        if (url.pathname === '/mlhd-similar-recordings/json') {
+          const body = parseJsonBody<Array<{ recording_mbids?: string[] }>>(init);
+          if (body[0]?.recording_mbids?.[0] === 'mbid-digital-love') {
+            return jsonResponse([
+              {
+                recording_mbid: 'mbid-cassius-1999',
+                recording_name: '1999',
+                artist_credit_name: 'Cassius',
+                score: 400,
+              },
+            ]);
+          }
+          return jsonResponse([]);
+        }
+        if (url.pathname === '/similar-artists/json') {
+          const body = parseJsonBody<Array<{ artist_mbids?: string[] }>>(init);
+          if (body[0]?.artist_mbids?.[0] === 'artist-mbid-cassius') {
+            return jsonResponse([
+              {
+                artist_mbid: 'artist-mbid-modjo',
+                name: 'Modjo',
+                score: 500,
+              },
+            ]);
+          }
+          return jsonResponse([]);
+        }
+        return jsonResponse([]);
+      };
+
+      const chainService = new PlaylistChainService(
+        trackRepo,
+        playlistRepo,
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        { requestDelayMs: 0 },
+      );
+
+      const res = await chainService.generatePlaylist({
+        seedRatingKey: '1',
+        limit: 4,
+        name: 'Tiered Fallback Radio',
+      });
+
+      assert.equal(res.stopReason, 'limit_reached');
+      // 1 (seed) -> 2 (MLHD) -> 3 (similar-artists) -> 4 (local Plex metadata)
+      assert.deepEqual(
+        res.playlist.tracks.map((t) => t.ratingKey),
+        ['1', '2', '3', '4'],
+      );
+    } finally {
+      database.close();
+    }
+  });
+
+  it('applies artist cooldown so the same artist is not clustered back-to-back when alternatives exist', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+
+      trackRepo.syncLibrarySnapshot([
+        makeTrack('1', 'Daft Punk', 'Digital Love', 'Discovery', 'mbid-1'),
+        makeTrack('2', 'Daft Punk', 'Voyager', 'Discovery', 'mbid-2'),
+        makeTrack('3', 'Justice', 'Genesis', 'Cross', 'mbid-3'),
+      ]);
+
+      const mockFetch: typeof fetch = async (input) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString());
+        if (url.pathname === '/similar-recordings/json') {
+          return jsonResponse([
+            {
+              recording_mbid: 'mbid-2',
+              recording_name: 'Voyager',
+              artist_credit_name: 'Daft Punk',
+              score: 500,
+            },
+            {
+              recording_mbid: 'mbid-3',
+              recording_name: 'Genesis',
+              artist_credit_name: 'Justice',
+              score: 450,
+            },
+          ]);
+        }
+        return jsonResponse([]);
+      };
+
+      const chainService = new PlaylistChainService(
+        trackRepo,
+        playlistRepo,
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        { requestDelayMs: 0, artistCooldown: 2 },
+      );
+
+      const res = await chainService.generatePlaylist({ seedRatingKey: '1', limit: 2 });
+      // Skips Daft Punk (cooldown) and picks Justice first
+      assert.deepEqual(
+        res.playlist.tracks.map((t) => t.ratingKey),
+        ['1', '3'],
+      );
+    } finally {
+      database.close();
+    }
+  });
 });

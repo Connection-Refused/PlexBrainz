@@ -19,6 +19,11 @@ export interface UpsertTrackInput {
   year: number | null;
   thumb: string | null;
   mbid?: string | null;
+  artistMbid?: string | null;
+  genres?: string[];
+  styles?: string[];
+  moods?: string[];
+  grandparentRatingKey?: string | null;
 }
 
 interface TrackRow {
@@ -34,6 +39,10 @@ interface TrackRow {
   year: number | null;
   thumb: string | null;
   mbid: string | null;
+  artist_mbid: string | null;
+  genres: string;
+  styles: string;
+  moods: string;
   synced_at: string;
 }
 
@@ -46,6 +55,34 @@ interface SyncRunRow {
   tracks_removed: number;
   sections_synced: string;
   error_message: string | null;
+}
+
+function parseTagArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter((item) => item.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function normalizeTagList(tags?: string[]): string[] {
+  if (!tags || tags.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const tag of tags) {
+    const trimmed = tag.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
 }
 
 function mapTrackRow(row: TrackRow): LibraryTrack {
@@ -62,6 +99,10 @@ function mapTrackRow(row: TrackRow): LibraryTrack {
     year: row.year !== null && row.year !== undefined ? Number(row.year) : null,
     thumb: row.thumb ? String(row.thumb) : null,
     mbid: row.mbid ? String(row.mbid) : null,
+    artistMbid: row.artist_mbid ? String(row.artist_mbid) : null,
+    genres: parseTagArray(row.genres),
+    styles: parseTagArray(row.styles),
+    moods: parseTagArray(row.moods),
     syncedAt: String(row.synced_at),
   };
 }
@@ -112,12 +153,14 @@ export class TrackRepo {
         INSERT INTO tracks (
           rating_key, section_id, title, artist, album_artist, album,
           duration_ms, track_number, disc_number, year, thumb, mbid,
+          artist_mbid, genres, styles, moods,
           norm_artist, norm_album_artist, norm_title,
           loose_artist, loose_album_artist, loose_title,
           synced_at
         ) VALUES (
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?,
           ?, ?, ?,
           ?, ?, ?,
           ?
@@ -134,6 +177,10 @@ export class TrackRepo {
           year = excluded.year,
           thumb = excluded.thumb,
           mbid = COALESCE(excluded.mbid, tracks.mbid),
+          artist_mbid = COALESCE(excluded.artist_mbid, tracks.artist_mbid),
+          genres = excluded.genres,
+          styles = excluded.styles,
+          moods = excluded.moods,
           norm_artist = excluded.norm_artist,
           norm_album_artist = excluded.norm_album_artist,
           norm_title = excluded.norm_title,
@@ -149,6 +196,10 @@ export class TrackRepo {
         const title = track.title.trim();
         const album = track.album.trim();
         const mbid = track.mbid?.trim().toLowerCase() || null;
+        const artistMbid = track.artistMbid?.trim().toLowerCase() || null;
+        const genres = JSON.stringify(normalizeTagList(track.genres));
+        const styles = JSON.stringify(normalizeTagList(track.styles));
+        const moods = JSON.stringify(normalizeTagList(track.moods));
 
         upsertStmt.run(
           track.ratingKey,
@@ -163,6 +214,10 @@ export class TrackRepo {
           track.year,
           track.thumb,
           mbid,
+          artistMbid,
+          genres,
+          styles,
+          moods,
           normalizeExact(artist),
           normalizeExact(albumArtist),
           normalizeExact(title),
@@ -196,6 +251,148 @@ export class TrackRepo {
     this.database.db
       .prepare('UPDATE tracks SET mbid = ? WHERE rating_key = ?')
       .run(normalized, ratingKey);
+  }
+
+  setArtistMbid(artistName: string, artistMbid: string | null): void {
+    const normalized = artistMbid?.trim().toLowerCase() || null;
+    const normArtist = normalizeExact(artistName);
+    if (!normArtist) return;
+    this.database.db
+      .prepare('UPDATE tracks SET artist_mbid = ? WHERE norm_artist = ? OR norm_album_artist = ?')
+      .run(normalized, normArtist, normArtist);
+  }
+
+  findTracksByArtist(
+    params: { artistMbid?: string | null; artistName?: string | null },
+    excludeRatingKeys?: ReadonlySet<string>,
+    limit = 20,
+  ): LibraryTrack[] {
+    const mbid = params.artistMbid?.trim().toLowerCase() || '';
+    const artistName = params.artistName?.trim() || '';
+    const normArtist = artistName ? normalizeExact(artistName) : '';
+    const looseArtist = artistName ? normalizeLooseArtist(artistName) : '';
+
+    let rows: TrackRow[] = [];
+    if (mbid) {
+      rows = this.database.db
+        .prepare('SELECT * FROM tracks WHERE artist_mbid = ? ORDER BY rating_key ASC LIMIT ?')
+        .all(mbid, limit * 3) as unknown as TrackRow[];
+    }
+    if (rows.length === 0 && normArtist) {
+      rows = this.database.db
+        .prepare(
+          `SELECT * FROM tracks
+           WHERE norm_artist = ? OR norm_album_artist = ?
+           ORDER BY rating_key ASC LIMIT ?`,
+        )
+        .all(normArtist, normArtist, limit * 3) as unknown as TrackRow[];
+    }
+    if (rows.length === 0 && looseArtist) {
+      rows = this.database.db
+        .prepare(
+          `SELECT * FROM tracks
+           WHERE loose_artist = ? OR loose_album_artist = ?
+           ORDER BY rating_key ASC LIMIT ?`,
+        )
+        .all(looseArtist, looseArtist, limit * 3) as unknown as TrackRow[];
+    }
+
+    const results: LibraryTrack[] = [];
+    for (const row of rows) {
+      if (excludeRatingKeys && excludeRatingKeys.has(String(row.rating_key))) continue;
+      results.push(mapTrackRow(row));
+      if (results.length >= limit) break;
+    }
+    return results;
+  }
+
+  /**
+   * Finds local tracks that share genres, styles, moods, or era (`year`) with `seed`.
+   * Returns scored candidates sorted from highest similarity to lowest.
+   */
+  findTracksByMetadataSimilarity(
+    seed: LibraryTrack,
+    excludeRatingKeys?: ReadonlySet<string>,
+    limit = 30,
+  ): Array<{ track: LibraryTrack; score: number }> {
+    const seedGenres = new Set(seed.genres.map((g) => g.toLowerCase()));
+    const seedStyles = new Set(seed.styles.map((s) => s.toLowerCase()));
+    const seedMoods = new Set(seed.moods.map((m) => m.toLowerCase()));
+    const hasTags = seedGenres.size > 0 || seedStyles.size > 0 || seedMoods.size > 0;
+
+    // Build a targeted SQL pre-filter when tags or year exist so we don't scan 150k rows unnecessarily
+    let rows: TrackRow[] = [];
+    if (hasTags) {
+      const conditions: string[] = [];
+      const params: Array<string | number> = [];
+      for (const g of seedGenres) {
+        conditions.push('LOWER(genres) LIKE ?');
+        params.push(`%"${g.replace(/"/g, '')}"%`);
+      }
+      for (const s of seedStyles) {
+        conditions.push('LOWER(styles) LIKE ?');
+        params.push(`%"${s.replace(/"/g, '')}"%`);
+      }
+      for (const m of seedMoods) {
+        conditions.push('LOWER(moods) LIKE ?');
+        params.push(`%"${m.replace(/"/g, '')}"%`);
+      }
+      if (conditions.length > 0) {
+        rows = this.database.db
+          .prepare(`SELECT * FROM tracks WHERE ${conditions.join(' OR ')} LIMIT 1500`)
+          .all(...params) as unknown as TrackRow[];
+      }
+    }
+
+    if (rows.length === 0 && seed.year !== null) {
+      rows = this.database.db
+        .prepare('SELECT * FROM tracks WHERE year BETWEEN ? AND ? LIMIT 1000')
+        .all(seed.year - 10, seed.year + 10) as unknown as TrackRow[];
+    }
+
+    if (rows.length === 0) {
+      return [];
+    }
+
+    const seedNormArtist = normalizeExact(seed.artist);
+    const scored: Array<{ track: LibraryTrack; score: number }> = [];
+
+    for (const row of rows) {
+      const key = String(row.rating_key);
+      if (key === seed.ratingKey || excludeRatingKeys?.has(key)) continue;
+
+      const cand = mapTrackRow(row);
+      let score = 0;
+
+      for (const g of cand.genres) {
+        if (seedGenres.has(g.toLowerCase())) score += 3.0;
+      }
+      for (const s of cand.styles) {
+        if (seedStyles.has(s.toLowerCase())) score += 2.5;
+      }
+      for (const m of cand.moods) {
+        if (seedMoods.has(m.toLowerCase())) score += 2.0;
+      }
+
+      if (seed.year !== null && cand.year !== null) {
+        const diff = Math.abs(seed.year - cand.year);
+        if (diff <= 3) score += 2.0;
+        else if (diff <= 8) score += 1.2;
+        else if (diff <= 15) score += 0.5;
+      }
+
+      if (score <= 0) continue;
+
+      // Prefer discovering other artists over staying on the exact same artist
+      if (normalizeExact(cand.artist) === seedNormArtist) {
+        score *= 0.6;
+      }
+
+      scored.push({ track: cand, score });
+    }
+
+    scored.sort((a, b) => b.score - a.score || a.track.ratingKey.localeCompare(b.track.ratingKey));
+    return scored.slice(0, limit);
   }
 
   findByMbid(mbid: string, excludeRatingKeys?: ReadonlySet<string>): LibraryTrack | null {

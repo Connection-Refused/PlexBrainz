@@ -18,6 +18,10 @@ export interface LibraryTrack {
   year: number | null;
   thumb: string | null;
   mbid: string | null;
+  artistMbid: string | null;
+  genres: string[];
+  styles: string[];
+  moods: string[];
   syncedAt: string;
 }
 

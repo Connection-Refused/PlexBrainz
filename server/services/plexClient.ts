@@ -44,8 +44,32 @@ interface PlexGuidRaw {
   id?: string;
 }
 
+interface PlexTagRaw {
+  tag?: string;
+}
+
+export interface PlexArtistMetadata {
+  ratingKey: string;
+  title: string;
+  mbid: string | null;
+  genres: string[];
+  styles: string[];
+  moods: string[];
+}
+
+interface PlexArtistRaw {
+  ratingKey?: string | number;
+  title?: string;
+  guid?: string;
+  Guid?: PlexGuidRaw[];
+  Genre?: PlexTagRaw[];
+  Style?: PlexTagRaw[];
+  Mood?: PlexTagRaw[];
+}
+
 interface PlexTrackRaw {
   ratingKey?: string | number;
+  grandparentRatingKey?: string | number;
   title?: string;
   originalTitle?: string;
   grandparentTitle?: string;
@@ -59,11 +83,25 @@ interface PlexTrackRaw {
   parentThumb?: string;
   guid?: string;
   Guid?: PlexGuidRaw[];
+  Genre?: PlexTagRaw[];
+  Style?: PlexTagRaw[];
+  Mood?: PlexTagRaw[];
 }
 
 const MBID_GUID_RE = /^mbid:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 
-function extractMbidFromPlexTrack(item: PlexTrackRaw): string | null {
+function extractPlexTags(tags?: PlexTagRaw[]): string[] {
+  if (!Array.isArray(tags)) return [];
+  const out: string[] = [];
+  for (const item of tags) {
+    if (typeof item?.tag === 'string' && item.tag.trim()) {
+      out.push(item.tag.trim());
+    }
+  }
+  return out;
+}
+
+function extractMbidFromPlexItem(item: { guid?: string; Guid?: PlexGuidRaw[] }): string | null {
   if (Array.isArray(item.Guid)) {
     for (const entry of item.Guid) {
       if (typeof entry?.id !== 'string') continue;
@@ -272,6 +310,8 @@ export class PlexClient {
 
         collected.push({
           ratingKey: String(item.ratingKey),
+          grandparentRatingKey:
+            item.grandparentRatingKey !== undefined ? String(item.grandparentRatingKey) : null,
           sectionId,
           title: String(item.title),
           artist,
@@ -282,7 +322,60 @@ export class PlexClient {
           discNumber: item.parentIndex !== undefined ? Number(item.parentIndex) : null,
           year: yearNum !== null && Number.isFinite(yearNum) ? yearNum : null,
           thumb: item.thumb ? String(item.thumb) : item.parentThumb ? String(item.parentThumb) : null,
-          mbid: extractMbidFromPlexTrack(item),
+          mbid: extractMbidFromPlexItem(item),
+          genres: extractPlexTags(item.Genre),
+          styles: extractPlexTags(item.Style),
+          moods: extractPlexTags(item.Mood),
+        });
+      }
+
+      start += metadata.length;
+      const totalSize = mc?.totalSize !== undefined ? Number(mc.totalSize) : undefined;
+      if (totalSize !== undefined && start >= totalSize) {
+        break;
+      }
+      if (totalSize === undefined && metadata.length < this.pageSize) {
+        break;
+      }
+    }
+
+    return collected;
+  }
+
+  async getSectionArtists(
+    plexUrl: string,
+    plexToken: string,
+    sectionId: string,
+    signal?: AbortSignal,
+  ): Promise<PlexArtistMetadata[]> {
+    const collected: PlexArtistMetadata[] = [];
+    let start = 0;
+
+    while (true) {
+      const query = `/library/sections/${encodeURIComponent(sectionId)}/all?type=8&includeGuids=1&X-Plex-Container-Start=${start}&X-Plex-Container-Size=${this.pageSize}`;
+      const payload = await this.requestJson<PlexMediaContainer<PlexArtistRaw>>(
+        plexUrl,
+        plexToken,
+        query,
+        'GET',
+        signal,
+      );
+
+      const mc = payload.MediaContainer;
+      const metadata = mc?.Metadata ?? [];
+      if (metadata.length === 0) {
+        break;
+      }
+
+      for (const item of metadata) {
+        if (item.ratingKey === undefined || !item.title) continue;
+        collected.push({
+          ratingKey: String(item.ratingKey),
+          title: String(item.title),
+          mbid: extractMbidFromPlexItem(item),
+          genres: extractPlexTags(item.Genre),
+          styles: extractPlexTags(item.Style),
+          moods: extractPlexTags(item.Mood),
         });
       }
 

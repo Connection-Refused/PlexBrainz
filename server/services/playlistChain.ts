@@ -1,8 +1,11 @@
 import type { TrackRepo } from '../db/trackRepo.js';
 import type { PlaylistRepo } from '../db/playlistRepo.js';
-import type { ListenBrainzClient } from './listenbrainzClient.js';
+import type {
+  ListenBrainzClient,
+  ListenBrainzSimilarTrack,
+} from './listenbrainzClient.js';
 import type { LogBuffer } from './logBuffer.js';
-import { buildCanonicalTrackKey } from './normalize.js';
+import { buildCanonicalTrackKey, normalizeExact } from './normalize.js';
 import type {
   ChainStepEvent,
   ChainStopReason,
@@ -17,6 +20,8 @@ export interface PlaylistChainOptions {
   requestDelayMs?: number;
   /** Max allowed playlist size */
   maxLimit?: number;
+  /** Number of recent hops before an artist can be repeated (0 disables cooldown) */
+  artistCooldown?: number;
   logger?: LogBuffer;
 }
 
@@ -60,6 +65,7 @@ export class PlaylistChainService {
   private readonly similarLimit: number;
   private readonly requestDelayMs: number;
   private readonly maxLimit: number;
+  private readonly artistCooldown: number;
   private readonly logger?: LogBuffer;
 
   constructor(
@@ -71,7 +77,253 @@ export class PlaylistChainService {
     this.similarLimit = options.similarLimit ?? 100;
     this.requestDelayMs = options.requestDelayMs ?? 150;
     this.maxLimit = options.maxLimit ?? 200;
+    this.artistCooldown = options.artistCooldown ?? 2;
     this.logger = options.logger;
+  }
+
+  private isArtistOnCooldown(artist: string, recentArtists: string[]): boolean {
+    if (this.artistCooldown <= 0 || recentArtists.length === 0) return false;
+    const norm = normalizeExact(artist);
+    return norm ? recentArtists.includes(norm) : false;
+  }
+
+  private pushRecentArtist(recentArtists: string[], artist: string): void {
+    if (this.artistCooldown <= 0) return;
+    const norm = normalizeExact(artist);
+    if (!norm) return;
+    recentArtists.push(norm);
+    while (recentArtists.length > this.artistCooldown) {
+      recentArtists.shift();
+    }
+  }
+
+  private matchSimilarRecordings(
+    similar: ListenBrainzSimilarTrack[],
+    usedRatingKeys: Set<string>,
+    usedCanonicalKeys: Set<string>,
+    recentArtists: string[],
+  ): {
+    freshMatch: { track: LibraryTrack; score: number; rank: number } | null;
+    cooldownFallback: { track: LibraryTrack; score: number; rank: number } | null;
+    checked: number;
+    skippedMissing: number;
+    skippedDuplicate: number;
+  } {
+    let freshMatch: { track: LibraryTrack; score: number; rank: number } | null = null;
+    let cooldownFallback: { track: LibraryTrack; score: number; rank: number } | null = null;
+    let checked = 0;
+    let skippedMissing = 0;
+    let skippedDuplicate = 0;
+
+    for (let i = 0; i < similar.length; i += 1) {
+      const candidate = similar[i]!;
+      checked += 1;
+
+      const candidateCanonical = buildCanonicalTrackKey(candidate.artist, candidate.name);
+      if (usedCanonicalKeys.has(candidateCanonical)) {
+        skippedDuplicate += 1;
+        continue;
+      }
+
+      let localMatch =
+        (candidate.mbid
+          ? this.trackRepo.findByMbid(candidate.mbid, usedRatingKeys)
+          : null) ??
+        this.trackRepo.findMatch(candidate.artist, candidate.name, usedRatingKeys);
+
+      if (!localMatch) {
+        const anyLocal =
+          (candidate.mbid ? this.trackRepo.findByMbid(candidate.mbid) : null) ??
+          this.trackRepo.findMatch(candidate.artist, candidate.name);
+        if (anyLocal) {
+          skippedDuplicate += 1;
+        } else {
+          skippedMissing += 1;
+        }
+        continue;
+      }
+
+      const localCanonical = buildCanonicalTrackKey(localMatch.artist, localMatch.title);
+      if (usedRatingKeys.has(localMatch.ratingKey) || usedCanonicalKeys.has(localCanonical)) {
+        skippedDuplicate += 1;
+        continue;
+      }
+
+      if (!localMatch.mbid && candidate.mbid) {
+        this.trackRepo.setMbid(localMatch.ratingKey, candidate.mbid);
+        localMatch = { ...localMatch, mbid: candidate.mbid };
+      }
+
+      const picked = { track: localMatch, score: candidate.match, rank: i + 1 };
+      if (this.isArtistOnCooldown(localMatch.artist, recentArtists)) {
+        if (!cooldownFallback) {
+          cooldownFallback = picked;
+        }
+        continue;
+      }
+
+      freshMatch = picked;
+      break;
+    }
+
+    return { freshMatch, cooldownFallback, checked, skippedMissing, skippedDuplicate };
+  }
+
+  private computeAnchorAffinity(anchor: LibraryTrack, candidate: LibraryTrack): number {
+    const anchorGenres = new Set(anchor.genres.map((g) => g.toLowerCase()));
+    const anchorStyles = new Set(anchor.styles.map((s) => s.toLowerCase()));
+    const anchorMoods = new Set(anchor.moods.map((m) => m.toLowerCase()));
+    let bonus = 0;
+
+    for (const g of candidate.genres) {
+      if (anchorGenres.has(g.toLowerCase())) bonus += 0.15;
+    }
+    for (const s of candidate.styles) {
+      if (anchorStyles.has(s.toLowerCase())) bonus += 0.12;
+    }
+    for (const m of candidate.moods) {
+      if (anchorMoods.has(m.toLowerCase())) bonus += 0.1;
+    }
+    if (anchor.year !== null && candidate.year !== null) {
+      const diff = Math.abs(anchor.year - candidate.year);
+      if (diff <= 5) bonus += 0.1;
+      else if (diff <= 12) bonus += 0.05;
+    }
+    return bonus;
+  }
+
+  private async trySimilarArtistsTier(params: {
+    currentSeed: LibraryTrack;
+    anchorSeed: LibraryTrack;
+    usedRatingKeys: Set<string>;
+    usedCanonicalKeys: Set<string>;
+    recentArtists: string[];
+    signal?: AbortSignal;
+  }): Promise<{
+    freshMatch: { track: LibraryTrack; score: number; rank: number; source: string } | null;
+    cooldownFallback: { track: LibraryTrack; score: number; rank: number; source: string } | null;
+  }> {
+    let artistMbid = params.currentSeed.artistMbid;
+    if (!artistMbid) {
+      artistMbid = await this.listenBrainzClient.resolveArtistMbid({
+        artist: params.currentSeed.artist,
+        signal: params.signal,
+      });
+      if (artistMbid) {
+        this.trackRepo.setArtistMbid(params.currentSeed.artist, artistMbid);
+      }
+    }
+
+    if (!artistMbid) {
+      return { freshMatch: null, cooldownFallback: null };
+    }
+
+    let similarArtists;
+    try {
+      similarArtists = await this.listenBrainzClient.getSimilarArtists({
+        artistMbid,
+        limit: this.similarLimit,
+        signal: params.signal,
+      });
+    } catch {
+      return { freshMatch: null, cooldownFallback: null };
+    }
+
+    let freshMatch: { track: LibraryTrack; score: number; rank: number; source: string } | null = null;
+    let cooldownFallback: { track: LibraryTrack; score: number; rank: number; source: string } | null = null;
+
+    for (let i = 0; i < similarArtists.length; i += 1) {
+      const artistCand = similarArtists[i]!;
+      const localTracks = this.trackRepo.findTracksByArtist(
+        { artistMbid: artistCand.mbid, artistName: artistCand.name },
+        params.usedRatingKeys,
+        15,
+      );
+
+      for (const track of localTracks) {
+        const canonical = buildCanonicalTrackKey(track.artist, track.title);
+        if (params.usedCanonicalKeys.has(canonical)) continue;
+
+        const score = Math.min(
+          1,
+          artistCand.match * 0.8 + this.computeAnchorAffinity(params.anchorSeed, track) * 0.2,
+        );
+        const picked = { track, score, rank: i + 1, source: 'ListenBrainz similar-artists' };
+
+        if (this.isArtistOnCooldown(track.artist, params.recentArtists)) {
+          if (!cooldownFallback || picked.score > cooldownFallback.score) {
+            cooldownFallback = picked;
+          }
+          continue;
+        }
+
+        if (!freshMatch || picked.score > freshMatch.score) {
+          freshMatch = picked;
+        }
+      }
+
+      if (freshMatch) break;
+    }
+
+    return { freshMatch, cooldownFallback };
+  }
+
+  private tryLocalMetadataTier(params: {
+    currentSeed: LibraryTrack;
+    anchorSeed: LibraryTrack;
+    usedRatingKeys: Set<string>;
+    usedCanonicalKeys: Set<string>;
+    recentArtists: string[];
+  }): {
+    freshMatch: { track: LibraryTrack; score: number; rank: number; source: string } | null;
+    cooldownFallback: { track: LibraryTrack; score: number; rank: number; source: string } | null;
+  } {
+    const hasAnchorTags =
+      params.anchorSeed.genres.length > 0 ||
+      params.anchorSeed.styles.length > 0 ||
+      params.anchorSeed.moods.length > 0 ||
+      params.anchorSeed.year !== null;
+
+    const primarySeed = hasAnchorTags ? params.anchorSeed : params.currentSeed;
+    const candidates = this.trackRepo.findTracksByMetadataSimilarity(
+      primarySeed,
+      params.usedRatingKeys,
+      40,
+    );
+
+    if (candidates.length === 0) {
+      return { freshMatch: null, cooldownFallback: null };
+    }
+
+    const maxScore = candidates[0]!.score || 1;
+    let freshMatch: { track: LibraryTrack; score: number; rank: number; source: string } | null = null;
+    let cooldownFallback: { track: LibraryTrack; score: number; rank: number; source: string } | null = null;
+
+    for (let i = 0; i < candidates.length; i += 1) {
+      const { track, score } = candidates[i]!;
+      const canonical = buildCanonicalTrackKey(track.artist, track.title);
+      if (params.usedCanonicalKeys.has(canonical)) continue;
+
+      const normalizedScore = Math.min(1, Math.max(0, score / maxScore));
+      const picked = {
+        track,
+        score: normalizedScore,
+        rank: i + 1,
+        source: 'local Plex metadata',
+      };
+
+      if (this.isArtistOnCooldown(track.artist, params.recentArtists)) {
+        if (!cooldownFallback) {
+          cooldownFallback = picked;
+        }
+        continue;
+      }
+
+      freshMatch = picked;
+      break;
+    }
+
+    return { freshMatch, cooldownFallback };
   }
 
   /**
@@ -123,6 +375,8 @@ export class PlaylistChainService {
     const usedCanonicalKeys = new Set<string>([
       buildCanonicalTrackKey(seedTrack.artist, seedTrack.title),
     ]);
+    const recentArtists: string[] = [];
+    this.pushRecentArtist(recentArtists, seedTrack.artist);
 
     params.onEvent?.({
       type: 'started',
@@ -182,130 +436,173 @@ export class PlaylistChainService {
           }
         }
 
-        if (!seedMbid) {
-          stopReason = 'dead_end';
-          this.logger?.warn(
-            'playlist-chain',
-            `Hop #${hopsPerformed}: Could not resolve MusicBrainz Recording ID for "${currentSeed.title}" by ${currentSeed.artist}.`,
-          );
-          params.onEvent?.({
-            type: 'dead_end',
-            playlistId,
-            currentCount,
-            targetLimit,
-            seedTrack: {
-              ratingKey: currentSeed.ratingKey,
-              title: currentSeed.title,
-              artist: currentSeed.artist,
-            },
-            candidatesChecked: 0,
-            skippedMissing: 0,
-            skippedDuplicate: 0,
-            stopReason: 'dead_end',
-            message: `Could not find a MusicBrainz Recording ID for "${currentSeed.title}" by ${currentSeed.artist}.`,
-          });
-          break;
-        }
-
-        let similar = await this.listenBrainzClient.getSimilarTracks({
-          mbid: seedMbid,
-          limit: this.similarLimit,
-          signal: params.signal,
-        });
-
-        // If Plex's stored MBID had no ListenBrainz similarity data, try resolving via recording-search
-        if (similar.length === 0 && hadExistingMbid) {
-          this.logger?.info(
-            'playlist-chain',
-            `Hop #${hopsPerformed}: 0 similar tracks for stored MBID ${seedMbid}; trying ListenBrainz recording search for "${currentSeed.title}" by ${currentSeed.artist}...`,
-          );
-          const fallbackMbid = await this.listenBrainzClient.resolveRecordingMbid({
-            artist: currentSeed.artist,
-            track: currentSeed.title,
-            signal: params.signal,
-          });
-          if (fallbackMbid && fallbackMbid !== seedMbid) {
-            const fallbackSimilar = await this.listenBrainzClient.getSimilarTracks({
-              mbid: fallbackMbid,
-              limit: this.similarLimit,
-              signal: params.signal,
-            });
-            if (fallbackSimilar.length > 0) {
-              seedMbid = fallbackMbid;
-              this.trackRepo.setMbid(currentSeed.ratingKey, fallbackMbid);
-              currentSeed = { ...currentSeed, mbid: fallbackMbid };
-              similar = fallbackSimilar;
-              this.logger?.info(
-                'playlist-chain',
-                `Fallback MBID ${fallbackMbid} returned ${similar.length} similar tracks.`,
-              );
-            }
-          }
-        }
-
         let matchedNext: LibraryTrack | null = null;
         let matchedScore = 0;
         let matchedRank = 0;
+        let matchSource = 'ListenBrainz';
         let hopChecked = 0;
         let hopSkippedMissing = 0;
         let hopSkippedDuplicate = 0;
+        let cooldownFallback: {
+          track: LibraryTrack;
+          score: number;
+          rank: number;
+          source: string;
+        } | null = null;
 
-        for (let i = 0; i < similar.length; i += 1) {
-          const candidate = similar[i]!;
-          hopChecked += 1;
-          totalCandidatesChecked += 1;
+        // Tier 1a: ListenBrainz session-based similar recordings
+        if (seedMbid) {
+          let similar = await this.listenBrainzClient.getSimilarTracks({
+            mbid: seedMbid,
+            limit: this.similarLimit,
+            signal: params.signal,
+          });
 
-          const candidateCanonical = buildCanonicalTrackKey(candidate.artist, candidate.name);
-          if (usedCanonicalKeys.has(candidateCanonical)) {
-            hopSkippedDuplicate += 1;
-            totalSkippedDuplicate += 1;
-            continue;
-          }
-
-          let localMatch =
-            (candidate.mbid
-              ? this.trackRepo.findByMbid(candidate.mbid, usedRatingKeys)
-              : null) ??
-            this.trackRepo.findMatch(candidate.artist, candidate.name, usedRatingKeys);
-
-          if (!localMatch) {
-            // Check whether it missed because every local copy was already used vs truly missing
-            const anyLocal =
-              (candidate.mbid ? this.trackRepo.findByMbid(candidate.mbid) : null) ??
-              this.trackRepo.findMatch(candidate.artist, candidate.name);
-            if (anyLocal) {
-              hopSkippedDuplicate += 1;
-              totalSkippedDuplicate += 1;
-            } else {
-              hopSkippedMissing += 1;
-              totalSkippedMissing += 1;
+          if (similar.length === 0 && hadExistingMbid) {
+            this.logger?.info(
+              'playlist-chain',
+              `Hop #${hopsPerformed}: 0 similar tracks for stored MBID ${seedMbid}; trying ListenBrainz recording search for "${currentSeed.title}" by ${currentSeed.artist}...`,
+            );
+            const fallbackMbid = await this.listenBrainzClient.resolveRecordingMbid({
+              artist: currentSeed.artist,
+              track: currentSeed.title,
+              signal: params.signal,
+            });
+            if (fallbackMbid && fallbackMbid !== seedMbid) {
+              const fallbackSimilar = await this.listenBrainzClient.getSimilarTracks({
+                mbid: fallbackMbid,
+                limit: this.similarLimit,
+                signal: params.signal,
+              });
+              if (fallbackSimilar.length > 0) {
+                seedMbid = fallbackMbid;
+                this.trackRepo.setMbid(currentSeed.ratingKey, fallbackMbid);
+                currentSeed = { ...currentSeed, mbid: fallbackMbid };
+                similar = fallbackSimilar;
+                this.logger?.info(
+                  'playlist-chain',
+                  `Fallback MBID ${fallbackMbid} returned ${similar.length} similar tracks.`,
+                );
+              }
             }
-            continue;
           }
 
-          const localCanonical = buildCanonicalTrackKey(localMatch.artist, localMatch.title);
-          if (usedRatingKeys.has(localMatch.ratingKey) || usedCanonicalKeys.has(localCanonical)) {
-            hopSkippedDuplicate += 1;
-            totalSkippedDuplicate += 1;
-            continue;
-          }
+          if (similar.length > 0) {
+            const res = this.matchSimilarRecordings(
+              similar,
+              usedRatingKeys,
+              usedCanonicalKeys,
+              recentArtists,
+            );
+            hopChecked += res.checked;
+            hopSkippedMissing += res.skippedMissing;
+            hopSkippedDuplicate += res.skippedDuplicate;
+            totalCandidatesChecked += res.checked;
+            totalSkippedMissing += res.skippedMissing;
+            totalSkippedDuplicate += res.skippedDuplicate;
 
-          if (!localMatch.mbid && candidate.mbid) {
-            this.trackRepo.setMbid(localMatch.ratingKey, candidate.mbid);
-            localMatch = { ...localMatch, mbid: candidate.mbid };
+            if (res.freshMatch) {
+              matchedNext = res.freshMatch.track;
+              matchedScore = res.freshMatch.score;
+              matchedRank = res.freshMatch.rank;
+              matchSource = 'ListenBrainz similar-recordings';
+            } else if (res.cooldownFallback) {
+              cooldownFallback = {
+                ...res.cooldownFallback,
+                source: 'ListenBrainz similar-recordings',
+              };
+            }
           }
+        }
 
-          matchedNext = localMatch;
-          matchedScore = candidate.match;
-          matchedRank = i + 1;
-          break;
+        // Tier 1b: ListenBrainz MLHD historical similar recordings
+        if (!matchedNext && seedMbid) {
+          try {
+            const mlhdSimilar = await this.listenBrainzClient.getMlhdSimilarTracks({
+              mbid: seedMbid,
+              limit: this.similarLimit,
+              signal: params.signal,
+            });
+            if (mlhdSimilar.length > 0) {
+              const res = this.matchSimilarRecordings(
+                mlhdSimilar,
+                usedRatingKeys,
+                usedCanonicalKeys,
+                recentArtists,
+              );
+              hopChecked += res.checked;
+              hopSkippedMissing += res.skippedMissing;
+              hopSkippedDuplicate += res.skippedDuplicate;
+              totalCandidatesChecked += res.checked;
+              totalSkippedMissing += res.skippedMissing;
+              totalSkippedDuplicate += res.skippedDuplicate;
+
+              if (res.freshMatch) {
+                matchedNext = res.freshMatch.track;
+                matchedScore = res.freshMatch.score;
+                matchedRank = res.freshMatch.rank;
+                matchSource = 'ListenBrainz MLHD';
+              } else if (!cooldownFallback && res.cooldownFallback) {
+                cooldownFallback = { ...res.cooldownFallback, source: 'ListenBrainz MLHD' };
+              }
+            }
+          } catch {
+            // MLHD endpoint unavailable; continue to next tier
+          }
+        }
+
+        // Tier 2: ListenBrainz similar artists -> local tracks
+        if (!matchedNext) {
+          const artistTier = await this.trySimilarArtistsTier({
+            currentSeed,
+            anchorSeed: seedTrack,
+            usedRatingKeys,
+            usedCanonicalKeys,
+            recentArtists,
+            signal: params.signal,
+          });
+          if (artistTier.freshMatch) {
+            matchedNext = artistTier.freshMatch.track;
+            matchedScore = artistTier.freshMatch.score;
+            matchedRank = artistTier.freshMatch.rank;
+            matchSource = artistTier.freshMatch.source;
+          } else if (!cooldownFallback && artistTier.cooldownFallback) {
+            cooldownFallback = artistTier.cooldownFallback;
+          }
+        }
+
+        // Tier 3: Local Plex metadata similarity (genres, styles, moods, year)
+        if (!matchedNext) {
+          const localTier = this.tryLocalMetadataTier({
+            currentSeed,
+            anchorSeed: seedTrack,
+            usedRatingKeys,
+            usedCanonicalKeys,
+            recentArtists,
+          });
+          if (localTier.freshMatch) {
+            matchedNext = localTier.freshMatch.track;
+            matchedScore = localTier.freshMatch.score;
+            matchedRank = localTier.freshMatch.rank;
+            matchSource = localTier.freshMatch.source;
+          } else if (!cooldownFallback && localTier.cooldownFallback) {
+            cooldownFallback = localTier.cooldownFallback;
+          }
+        }
+
+        // Fallback: allow cooldown artist if no fresh artist was found across any tier
+        if (!matchedNext && cooldownFallback) {
+          matchedNext = cooldownFallback.track;
+          matchedScore = cooldownFallback.score;
+          matchedRank = cooldownFallback.rank;
+          matchSource = cooldownFallback.source;
         }
 
         if (!matchedNext) {
           stopReason = 'dead_end';
           this.logger?.warn(
             'playlist-chain',
-            `Hop #${hopsPerformed}: Dead end after "${currentSeed.title}" by ${currentSeed.artist} (${similar.length} similar from ListenBrainz, ${hopChecked} checked, ${hopSkippedMissing} missing locally, ${hopSkippedDuplicate} duplicate).`,
+            `Hop #${hopsPerformed}: Dead end after "${currentSeed.title}" by ${currentSeed.artist} (${hopChecked} checked, ${hopSkippedMissing} missing locally, ${hopSkippedDuplicate} duplicate).`,
           );
           params.onEvent?.({
             type: 'dead_end',
@@ -340,6 +637,7 @@ export class PlaylistChainService {
 
         usedRatingKeys.add(matchedNext.ratingKey);
         usedCanonicalKeys.add(buildCanonicalTrackKey(matchedNext.artist, matchedNext.title));
+        this.pushRecentArtist(recentArtists, matchedNext.artist);
         currentCount += 1;
 
         const previousSeed = currentSeed;
@@ -347,7 +645,7 @@ export class PlaylistChainService {
 
         this.logger?.info(
           'playlist-chain',
-          `Hop #${hopsPerformed}: Added "${matchedNext.title}" by ${matchedNext.artist} (rank #${matchedRank}/${similar.length}, skipped ${hopSkippedMissing} missing, ${hopSkippedDuplicate} dup).`,
+          `Hop #${hopsPerformed}: Added "${matchedNext.title}" by ${matchedNext.artist} via ${matchSource} (rank #${matchedRank}, skipped ${hopSkippedMissing} missing, ${hopSkippedDuplicate} dup).`,
         );
 
         params.onEvent?.({
@@ -364,7 +662,7 @@ export class PlaylistChainService {
           candidatesChecked: hopChecked,
           skippedMissing: hopSkippedMissing,
           skippedDuplicate: hopSkippedDuplicate,
-          message: `Added #${currentCount}: "${matchedNext.title}" by ${matchedNext.artist} (ListenBrainz rank #${matchedRank})`,
+          message: `Added #${currentCount}: "${matchedNext.title}" by ${matchedNext.artist} (${matchSource} #${matchedRank})`,
         });
       }
     } catch (err) {

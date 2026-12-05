@@ -22,6 +22,10 @@ CREATE TABLE IF NOT EXISTS tracks (
   year INTEGER,
   thumb TEXT,
   mbid TEXT,
+  artist_mbid TEXT,
+  genres TEXT NOT NULL DEFAULT '[]',
+  styles TEXT NOT NULL DEFAULT '[]',
+  moods TEXT NOT NULL DEFAULT '[]',
   norm_artist TEXT NOT NULL,
   norm_album_artist TEXT NOT NULL,
   norm_title TEXT NOT NULL,
@@ -48,6 +52,9 @@ CREATE INDEX IF NOT EXISTS idx_tracks_section
 
 CREATE INDEX IF NOT EXISTS idx_tracks_mbid
   ON tracks(mbid);
+
+CREATE INDEX IF NOT EXISTS idx_tracks_artist_mbid
+  ON tracks(artist_mbid);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
   title,
@@ -140,9 +147,23 @@ export class AppDatabase {
 
   private ensureMigrations(): void {
     const columns = this.db.prepare('PRAGMA table_info(tracks)').all() as Array<{ name: string }>;
-    if (!columns.some((col) => col.name === 'mbid')) {
+    const existing = new Set(columns.map((col) => col.name));
+    if (!existing.has('mbid')) {
       this.db.exec('ALTER TABLE tracks ADD COLUMN mbid TEXT;');
       this.db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_mbid ON tracks(mbid);');
+    }
+    if (!existing.has('artist_mbid')) {
+      this.db.exec('ALTER TABLE tracks ADD COLUMN artist_mbid TEXT;');
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_artist_mbid ON tracks(artist_mbid);');
+    }
+    if (!existing.has('genres')) {
+      this.db.exec("ALTER TABLE tracks ADD COLUMN genres TEXT NOT NULL DEFAULT '[]';");
+    }
+    if (!existing.has('styles')) {
+      this.db.exec("ALTER TABLE tracks ADD COLUMN styles TEXT NOT NULL DEFAULT '[]';");
+    }
+    if (!existing.has('moods')) {
+      this.db.exec("ALTER TABLE tracks ADD COLUMN moods TEXT NOT NULL DEFAULT '[]';");
     }
   }
 
