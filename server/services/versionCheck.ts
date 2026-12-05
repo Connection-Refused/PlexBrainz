@@ -27,6 +27,32 @@ export function readPackageVersion(): string {
   return '0.0.0';
 }
 
+export function readAppBranch(envBranch: string | undefined = process.env.APP_BRANCH): string {
+  if (typeof envBranch === 'string' && envBranch.trim()) {
+    return envBranch.trim();
+  }
+
+  const candidates = [
+    path.resolve(process.cwd(), '.git/HEAD'),
+    path.resolve(import.meta.dirname, '../../.git/HEAD'),
+    path.resolve(import.meta.dirname, '../../../.git/HEAD'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      const raw = fs.readFileSync(candidate, 'utf8').trim();
+      const prefix = 'ref: refs/heads/';
+      if (raw.startsWith(prefix)) {
+        const branch = raw.slice(prefix.length).trim();
+        if (branch) return branch;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  return 'main';
+}
+
 export function normalizeVersion(raw: string): string {
   return raw.trim().replace(/^v/i, '');
 }
@@ -56,6 +82,7 @@ export function compareSemver(a: string, b: string): number {
 export interface VersionCheckOptions {
   fetchFn?: FetchLike;
   currentVersion?: string;
+  branch?: string;
   repo?: string;
   cacheTtlMs?: number;
 }
@@ -63,6 +90,7 @@ export interface VersionCheckOptions {
 export class VersionCheckService {
   private readonly fetchFn: FetchLike;
   private readonly currentVersion: string;
+  private readonly branch: string;
   private readonly repo: string;
   private readonly cacheTtlMs: number;
   private cached: { info: AppVersionInfo; expiresAt: number } | null = null;
@@ -70,12 +98,17 @@ export class VersionCheckService {
   constructor(options: VersionCheckOptions = {}) {
     this.fetchFn = options.fetchFn ?? globalThis.fetch;
     this.currentVersion = normalizeVersion(options.currentVersion ?? readPackageVersion());
+    this.branch = options.branch?.trim() || readAppBranch();
     this.repo = options.repo ?? DEFAULT_REPO;
     this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
   }
 
   getCurrentVersion(): string {
     return this.currentVersion;
+  }
+
+  getBranch(): string {
+    return this.branch;
   }
 
   async getVersionInfo(): Promise<AppVersionInfo> {
@@ -115,6 +148,7 @@ export class VersionCheckService {
 
       const info: AppVersionInfo = {
         currentVersion: this.currentVersion,
+        branch: this.branch,
         latestVersion,
         updateAvailable: compareSemver(this.currentVersion, latestVersion) < 0,
         releaseUrl,
@@ -125,6 +159,7 @@ export class VersionCheckService {
     } catch (err) {
       const info: AppVersionInfo = {
         currentVersion: this.currentVersion,
+        branch: this.branch,
         latestVersion: null,
         updateAvailable: false,
         releaseUrl: null,

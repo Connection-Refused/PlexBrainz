@@ -492,6 +492,13 @@ export function App() {
           {versionInfo ? (
             <>
               <span>v{versionInfo.currentVersion}</span>
+              <span
+                className={`footer-branch ${
+                  versionInfo.branch === 'develop' ? 'footer-branch-develop' : 'footer-branch-main'
+                }`}
+              >
+                {versionInfo.branch}
+              </span>
               <span aria-hidden="true">·</span>
               {versionInfo.updateAvailable && versionInfo.latestVersion ? (
                 versionInfo.releaseUrl ? (

@@ -18,10 +18,13 @@ FROM node:24-alpine AS runtime
 
 WORKDIR /app
 
+ARG APP_BRANCH=main
+
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3001 \
-    DB_PATH=/app/data/plexbrainz.db
+    DB_PATH=/app/data/plexbrainz.db \
+    APP_BRANCH=${APP_BRANCH}
 
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force

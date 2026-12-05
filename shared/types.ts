@@ -143,6 +143,7 @@ export interface PlexTestResult {
 
 export interface AppVersionInfo {
   currentVersion: string;
+  branch: string;
   latestVersion: string | null;
   updateAvailable: boolean;
   releaseUrl: string | null;
