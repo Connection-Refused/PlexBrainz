@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="client/public/logo.svg" alt="PlexBrainz logo" width="84" height="84" />
+</p>
+
 # PlexBrainz
 
 **PlexBrainz** is a self-hosted music playlist builder for [Plex Media Server](https://www.plex.tv/) that builds cohesive playlists using a **sequential ListenBrainz chaining algorithm** against a local SQLite mirror of your Plex music library.

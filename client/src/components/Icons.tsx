@@ -9,11 +9,32 @@ export function PlexLogoIcon({ size = 28 }: { size?: number }) {
       role="img"
       width={size}
       height={size}
-      viewBox="0 0 32 32"
+      viewBox="0 0 64 64"
+      fill="none"
       aria-label="PlexBrainz logo"
     >
-      <rect width="32" height="32" rx="7" fill="#282A2D" stroke="#3A3F45" />
-      <path d="M10 7h6.5l7.5 9-7.5 9H10l7.5-9L10 7z" fill="#E5A00D" />
+      <defs>
+        <linearGradient id="plex-logo-gold" x1="24" y1="20" x2="43" y2="42" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#F2B42C" />
+          <stop offset="100%" stopColor="#E5A00D" />
+        </linearGradient>
+      </defs>
+      <rect x="2" y="2" width="60" height="60" rx="14" fill="#282A2D" stroke="#3A3F45" strokeWidth="2" />
+      <path
+        d="M27.5 13C20.5 11 13.5 14.5 11.5 21C8.5 24.5 8.5 31 11.5 35.5C11.5 41.5 16 45.5 22 45.5C24.5 48.5 30 48.5 33 45.5C36.5 50 44.5 50.5 49 46C54 43.5 56.5 36.5 54.5 30C56.5 23.5 52 16 45 14C40.5 10.5 33 10.5 27.5 13Z"
+        fill="#1F2326"
+        stroke="#F5F7FA"
+        strokeWidth="2.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M21 14C21.2 16.8 23 18.5 25.2 18.8M43.5 14.5C42.8 17.2 41 18.8 38.6 19M54 28.5C51.2 28.5 49.4 30 48.6 32M14.5 35C17 35 18.8 36.5 19.5 38.5"
+        stroke="#F5F7FA"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+      />
+      <path d="M24.5 20.5H33L42.5 31L33 41.5H24.5L34 31L24.5 20.5Z" fill="url(#plex-logo-gold)" />
     </svg>
   );
 }
