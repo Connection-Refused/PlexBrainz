@@ -70,11 +70,31 @@ The production server serves both the API and the compiled frontend bundle from 
 
 ### 5. Docker Deployment
 
-Plex.FM includes a multi-stage [Dockerfile](Dockerfile) and [compose.yaml](compose.yaml) that run as the non-root `node` user (`UID 1000`) and persist the SQLite database in `/app/data`. Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images are published to GitHub Container Registry on every release:
+Plex.FM includes a multi-stage [Dockerfile](Dockerfile) and [compose.yaml](compose.yaml) that run as the non-root `node` user (`UID 1000`) and persist the SQLite database in `/app/data`. Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images are published to GitHub Container Registry on every release.
 
-```bash
-# Pull the prebuilt image and start with Docker Compose
-docker compose up -d
+Save the following as `compose.yaml` and run `docker compose up -d`:
+
+```yaml
+services:
+  plexfm:
+    image: ghcr.io/connection-refused/plex.fm:latest
+    container_name: plex-fm
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    environment:
+      PORT: "3001"
+      HOST: "0.0.0.0"
+      DB_PATH: /app/data/plexfm.db
+      PLEX_URL: http://192.168.1.10:32400
+      PLEX_TOKEN: your_plex_token
+      PLEX_SECTION_IDS: ""
+      LASTFM_API_KEY: your_lastfm_api_key
+      SYNC_INTERVAL_MINUTES: "60"
+    volumes:
+      - ./data:/app/data
+    security_opt:
+      - no-new-privileges:true
 ```
 
 Or pull and run directly with Docker:
