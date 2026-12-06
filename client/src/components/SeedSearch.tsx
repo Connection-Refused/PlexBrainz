@@ -1,13 +1,26 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import type { LibraryTrack } from '../../../shared/types';
+import type {
+  GeneratePlaylistRequest,
+  LibraryFilterOptions,
+  LibraryTrack,
+  PublicSettings,
+} from '../../../shared/types';
 import { formatDuration, searchLibraryTracks } from '../api';
+import {
+  ChainControlsPanel,
+  createInitialChainControls,
+  toChainControlOptions,
+  type ChainControlsValue,
+} from './ChainControlsPanel';
 import { AlertIcon, CheckCircleIcon, SearchIcon, SparkChainIcon } from './Icons';
 import { TrackArt } from './TrackArt';
 
 interface SeedSearchProps {
   libraryTrackCount: number;
   building: boolean;
-  onGenerate: (params: { seedRatingKey: string; limit: number; name?: string }) => void;
+  filterOptions: LibraryFilterOptions | null;
+  defaultControls: PublicSettings | null;
+  onGenerate: (params: GeneratePlaylistRequest) => void;
   onOpenSettings: () => void;
   onSyncNow: () => void;
   syncing: boolean;
@@ -18,6 +31,8 @@ const LIMIT_PRESETS = [10, 20, 30, 50];
 export function SeedSearch({
   libraryTrackCount,
   building,
+  filterOptions,
+  defaultControls,
   onGenerate,
   onOpenSettings,
   onSyncNow,
@@ -32,6 +47,27 @@ export function SeedSearch({
   const [selectedSeed, setSelectedSeed] = useState<LibraryTrack | null>(null);
   const [limitValue, setLimitValue] = useState('20');
   const [playlistName, setPlaylistName] = useState('');
+  const [chainControls, setChainControls] = useState<ChainControlsValue>(() =>
+    createInitialChainControls({
+      artistCooldown: defaultControls?.defaultArtistCooldown,
+      discoveryBias: defaultControls?.defaultDiscoveryBias,
+      similarLimit: defaultControls?.defaultSimilarLimit,
+    }),
+  );
+
+  useEffect(() => {
+    if (!defaultControls) return;
+    setChainControls((prev) => ({
+      ...prev,
+      artistCooldown: defaultControls.defaultArtistCooldown,
+      discoveryBias: defaultControls.defaultDiscoveryBias,
+      similarLimit: defaultControls.defaultSimilarLimit,
+    }));
+  }, [
+    defaultControls?.defaultArtistCooldown,
+    defaultControls?.defaultDiscoveryBias,
+    defaultControls?.defaultSimilarLimit,
+  ]);
 
   const [seedError, setSeedError] = useState<string | null>(null);
   const [limitError, setLimitError] = useState<string | null>(null);
@@ -101,6 +137,7 @@ export function SeedSearch({
       seedRatingKey: selectedSeed!.ratingKey,
       limit: Number(limitValue.trim()),
       name: playlistName.trim() || undefined,
+      ...toChainControlOptions(chainControls),
     });
   };
 
@@ -367,6 +404,13 @@ export function SeedSearch({
                 enterKeyHint="done"
               />
             </div>
+
+            <ChainControlsPanel
+              value={chainControls}
+              onChange={setChainControls}
+              filterOptions={filterOptions}
+              disabled={building}
+            />
 
             <button type="submit" className="btn btn-primary" disabled={building}>
               <SparkChainIcon size={17} />

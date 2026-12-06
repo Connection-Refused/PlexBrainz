@@ -70,5 +70,8 @@ export function toPublicSettings(settings: AppSettings): PublicSettings {
     plexMachineId: settings.plexMachineId,
     plexSectionIds: settings.plexSectionIds,
     syncIntervalMinutes: settings.syncIntervalMinutes,
+    defaultArtistCooldown: settings.defaultArtistCooldown,
+    defaultDiscoveryBias: settings.defaultDiscoveryBias,
+    defaultSimilarLimit: settings.defaultSimilarLimit,
   };
 }

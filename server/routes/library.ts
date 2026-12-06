@@ -16,6 +16,10 @@ export function createLibraryRouter(deps: {
     res.json({ status: deps.librarySync.getStatus() });
   });
 
+  router.get('/filters', (_req, res) => {
+    res.json({ filters: deps.trackRepo.getFilterOptions() });
+  });
+
   router.get('/tracks', (req, res) => {
     const query = typeof req.query.q === 'string' ? req.query.q : '';
     const limitRaw = Number(req.query.limit ?? 30);

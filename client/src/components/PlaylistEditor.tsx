@@ -1,6 +1,18 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import type { ContinueChainRequest, LibraryTrack, PlaylistDetail } from '../../../shared/types';
+import type {
+  ContinueChainRequest,
+  LibraryFilterOptions,
+  LibraryTrack,
+  PlaylistDetail,
+  PublicSettings,
+} from '../../../shared/types';
 import { formatDuration, searchLibraryTracks } from '../api';
+import {
+  ChainControlsPanel,
+  createInitialChainControls,
+  toChainControlOptions,
+  type ChainControlsValue,
+} from './ChainControlsPanel';
 import {
   AlertIcon,
   ArrowDownIcon,
@@ -19,6 +31,8 @@ interface PlaylistEditorProps {
   building: boolean;
   syncingToPlex: boolean;
   pullingFromPlex: boolean;
+  filterOptions: LibraryFilterOptions | null;
+  defaultControls: PublicSettings | null;
   onRename: (name: string) => Promise<void>;
   onMoveTrack: (index: number, direction: -1 | 1) => Promise<void>;
   onRemoveTrack: (trackId: number) => Promise<void>;
@@ -49,6 +63,8 @@ export function PlaylistEditor({
   building,
   syncingToPlex,
   pullingFromPlex,
+  filterOptions,
+  defaultControls,
   onRename,
   onMoveTrack,
   onRemoveTrack,
@@ -73,7 +89,28 @@ export function PlaylistEditor({
   const [additionalError, setAdditionalError] = useState<string | null>(null);
   const [continueSeedKey, setContinueSeedKey] = useState('');
   const [fallbackToEarlier, setFallbackToEarlier] = useState(true);
+  const [continueControls, setContinueControls] = useState<ChainControlsValue>(() =>
+    createInitialChainControls({
+      artistCooldown: defaultControls?.defaultArtistCooldown,
+      discoveryBias: defaultControls?.defaultDiscoveryBias,
+      similarLimit: defaultControls?.defaultSimilarLimit,
+    }),
+  );
   const additionalInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!defaultControls) return;
+    setContinueControls((prev) => ({
+      ...prev,
+      artistCooldown: defaultControls.defaultArtistCooldown,
+      discoveryBias: defaultControls.defaultDiscoveryBias,
+      similarLimit: defaultControls.defaultSimilarLimit,
+    }));
+  }, [
+    defaultControls?.defaultArtistCooldown,
+    defaultControls?.defaultDiscoveryBias,
+    defaultControls?.defaultSimilarLimit,
+  ]);
 
   useEffect(() => {
     setNameInput(playlist.name);
@@ -139,6 +176,7 @@ export function PlaylistEditor({
       additionalTracks: parsed,
       seedRatingKey: continueSeedKey || undefined,
       fallbackToEarlierTracks: fallbackToEarlier,
+      ...toChainControlOptions(continueControls),
     });
   };
 
@@ -399,6 +437,13 @@ export function PlaylistEditor({
                 Fall back to earlier tracks in this playlist if the seed hits a dead end
               </label>
             </div>
+
+            <ChainControlsPanel
+              value={continueControls}
+              onChange={setContinueControls}
+              filterOptions={filterOptions}
+              disabled={building}
+            />
 
             <div className="row-actions">
               <button type="submit" className="btn btn-primary btn-sm" disabled={building}>

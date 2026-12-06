@@ -3,6 +3,8 @@ import type {
   AppVersionInfo,
   ChainStepEvent,
   ContinueChainRequest,
+  GeneratePlaylistRequest,
+  LibraryFilterOptions,
   LibraryStatus,
   PlaylistDetail,
   PlaylistSummary,
@@ -15,6 +17,7 @@ import {
   continuePlaylistStream,
   deletePlaylistApi,
   fetchAppVersion,
+  fetchLibraryFilterOptions,
   fetchLibraryStatus,
   fetchPlaylistDetail,
   fetchPlaylists,
@@ -50,6 +53,7 @@ interface FeedbackBanner {
 export function App() {
   const [settings, setSettings] = useState<PublicSettings | null>(null);
   const [libraryStatus, setLibraryStatus] = useState<LibraryStatus | null>(null);
+  const [filterOptions, setFilterOptions] = useState<LibraryFilterOptions | null>(null);
   const [versionInfo, setVersionInfo] = useState<AppVersionInfo | null>(null);
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
   const [activePlaylist, setActivePlaylist] = useState<PlaylistDetail | null>(null);
@@ -93,17 +97,22 @@ export function App() {
 
   const refreshInitialData = useCallback(async () => {
     try {
-      const [loadedSettings, loadedStatus, loadedPlaylists, loadedVersion] = await Promise.all([
-        fetchSettings(),
-        fetchLibraryStatus(),
-        fetchPlaylists(),
-        fetchAppVersion().catch(() => null),
-      ]);
+      const [loadedSettings, loadedStatus, loadedPlaylists, loadedVersion, loadedFilters] =
+        await Promise.all([
+          fetchSettings(),
+          fetchLibraryStatus(),
+          fetchPlaylists(),
+          fetchAppVersion().catch(() => null),
+          fetchLibraryFilterOptions().catch(() => null),
+        ]);
       setSettings(loadedSettings);
       setLibraryStatus(loadedStatus);
       setPlaylists(loadedPlaylists);
       if (loadedVersion) {
         setVersionInfo(loadedVersion);
+      }
+      if (loadedFilters) {
+        setFilterOptions(loadedFilters);
       }
     } catch (err) {
       announceError(err instanceof Error ? err.message : 'Failed to load PlexBrainz state.');
@@ -138,6 +147,10 @@ export function App() {
     try {
       const res = await syncLibraryNow();
       setLibraryStatus(res.status);
+      const refreshedFilters = await fetchLibraryFilterOptions().catch(() => null);
+      if (refreshedFilters) {
+        setFilterOptions(refreshedFilters);
+      }
       announceSuccess(
         `Plex library synced: ${res.run.tracksSynced.toLocaleString()} tracks cached` +
           (res.run.tracksRemoved > 0 ? ` (${res.run.tracksRemoved} stale removed).` : '.'),
@@ -184,11 +197,7 @@ export function App() {
     }
   };
 
-  const handleGeneratePlaylist = async (params: {
-    seedRatingKey: string;
-    limit: number;
-    name?: string;
-  }) => {
+  const handleGeneratePlaylist = async (params: GeneratePlaylistRequest) => {
     buildAbortRef.current?.abort();
     const controller = new AbortController();
     buildAbortRef.current = controller;
@@ -529,6 +538,8 @@ export function App() {
               building={building}
               syncingToPlex={syncingPlaylist}
               pullingFromPlex={pullingPlaylist}
+              filterOptions={filterOptions}
+              defaultControls={settings}
               onRename={handleRenamePlaylist}
               onMoveTrack={handleMoveTrack}
               onRemoveTrack={handleRemoveTrack}
@@ -545,6 +556,8 @@ export function App() {
             <SeedSearch
               libraryTrackCount={libraryStatus?.totalTracks ?? 0}
               building={building}
+              filterOptions={filterOptions}
+              defaultControls={settings}
               onGenerate={(params) => void handleGeneratePlaylist(params)}
               onOpenSettings={() => setSettingsOpen(true)}
               onSyncNow={() => void handleSyncLibrary()}

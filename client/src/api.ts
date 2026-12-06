@@ -5,6 +5,7 @@ import type {
   ContinueChainRequest,
   GeneratePlaylistRequest,
   ImportPlexPlaylistResult,
+  LibraryFilterOptions,
   LibraryStatus,
   LibraryTrack,
   LogEntry,
@@ -84,6 +85,12 @@ export async function fetchLibraryStatus(): Promise<LibraryStatus> {
   const res = await fetch('/api/library/status');
   const data = await parseJsonResponse<{ status: LibraryStatus }>(res);
   return data.status;
+}
+
+export async function fetchLibraryFilterOptions(): Promise<LibraryFilterOptions> {
+  const res = await fetch('/api/library/filters');
+  const data = await parseJsonResponse<{ filters: LibraryFilterOptions }>(res);
+  return data.filters;
 }
 
 export async function fetchAppVersion(): Promise<AppVersionInfo> {
@@ -249,6 +256,7 @@ export interface GenerateStreamResult {
   totalCandidatesChecked: number;
   totalSkippedMissing: number;
   totalSkippedDuplicate: number;
+  totalSkippedFiltered?: number;
 }
 
 async function readChainSseStream(

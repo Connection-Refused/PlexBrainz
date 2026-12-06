@@ -7,6 +7,8 @@ import type {
 import type { LogBuffer } from './logBuffer.js';
 import { buildCanonicalTrackKey, normalizeExact } from './normalize.js';
 import type {
+  ChainControlOptions,
+  ChainFilters,
   ChainStepEvent,
   ChainStopReason,
   LibraryTrack,
@@ -24,10 +26,20 @@ export interface PlaylistChainOptions {
   maxLimit?: number;
   /** Number of recent hops before an artist can be repeated (0 disables cooldown) */
   artistCooldown?: number;
+  /** Variety tuning from 0 (strict top match) to 1 (adventurous deep cuts) */
+  discoveryBias?: number;
+  /** Dynamic defaults provider (e.g. from SettingsRepo) */
+  getDefaultControls?: () => {
+    artistCooldown?: number;
+    discoveryBias?: number;
+    similarLimit?: number;
+  };
+  /** Optional RNG override for deterministic testing */
+  randomFn?: () => number;
   logger?: LogBuffer;
 }
 
-export interface GeneratePlaylistParams {
+export interface GeneratePlaylistParams extends ChainControlOptions {
   seedRatingKey: string;
   limit: number;
   name?: string;
@@ -35,7 +47,7 @@ export interface GeneratePlaylistParams {
   signal?: AbortSignal;
 }
 
-export interface ContinuePlaylistParams {
+export interface ContinuePlaylistParams extends ChainControlOptions {
   playlistId: number;
   additionalTracks?: number;
   targetLimit?: number;
@@ -52,6 +64,89 @@ export interface GeneratePlaylistResult {
   totalCandidatesChecked: number;
   totalSkippedMissing: number;
   totalSkippedDuplicate: number;
+  totalSkippedFiltered: number;
+}
+
+interface NormalizedChainFilters {
+  genres: Set<string>;
+  styles: Set<string>;
+  moods: Set<string>;
+  yearMin: number | null;
+  yearMax: number | null;
+  active: boolean;
+}
+
+interface ResolvedChainConfig {
+  artistCooldown: number;
+  discoveryBias: number;
+  similarLimit: number;
+  filters: NormalizedChainFilters;
+}
+
+function normalizeTagSet(tags?: string[]): Set<string> {
+  const out = new Set<string>();
+  if (!tags) return out;
+  for (const tag of tags) {
+    const trimmed = tag.trim().toLowerCase();
+    if (trimmed) out.add(trimmed);
+  }
+  return out;
+}
+
+function normalizeFilters(raw?: ChainFilters): NormalizedChainFilters {
+  const genres = normalizeTagSet(raw?.genres);
+  const styles = normalizeTagSet(raw?.styles);
+  const moods = normalizeTagSet(raw?.moods);
+  const yearMin =
+    raw?.yearMin !== undefined && raw.yearMin !== null && Number.isFinite(Number(raw.yearMin))
+      ? Math.floor(Number(raw.yearMin))
+      : null;
+  const yearMax =
+    raw?.yearMax !== undefined && raw.yearMax !== null && Number.isFinite(Number(raw.yearMax))
+      ? Math.floor(Number(raw.yearMax))
+      : null;
+
+  if (yearMin !== null && yearMax !== null && yearMin > yearMax) {
+    throw new Error('yearMin cannot be greater than yearMax.');
+  }
+
+  return {
+    genres,
+    styles,
+    moods,
+    yearMin,
+    yearMax,
+    active:
+      genres.size > 0 ||
+      styles.size > 0 ||
+      moods.size > 0 ||
+      yearMin !== null ||
+      yearMax !== null,
+  };
+}
+
+function matchesFilters(track: LibraryTrack, filters: NormalizedChainFilters): boolean {
+  if (!filters.active) return true;
+
+  if (filters.genres.size > 0) {
+    const hasGenre = track.genres.some((g) => filters.genres.has(g.toLowerCase()));
+    if (!hasGenre) return false;
+  }
+  if (filters.styles.size > 0) {
+    const hasStyle = track.styles.some((s) => filters.styles.has(s.toLowerCase()));
+    if (!hasStyle) return false;
+  }
+  if (filters.moods.size > 0) {
+    const hasMood = track.moods.some((m) => filters.moods.has(m.toLowerCase()));
+    if (!hasMood) return false;
+  }
+  if (filters.yearMin !== null) {
+    if (track.year === null || track.year < filters.yearMin) return false;
+  }
+  if (filters.yearMax !== null) {
+    if (track.year === null || track.year > filters.yearMax) return false;
+  }
+  return true;
 }
 
 async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -74,10 +169,13 @@ async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export class PlaylistChainService {
-  private readonly similarLimit: number;
+  private readonly explicitSimilarLimit?: number;
   private readonly requestDelayMs: number;
   private readonly maxLimit: number;
-  private readonly artistCooldown: number;
+  private readonly explicitArtistCooldown?: number;
+  private readonly explicitDiscoveryBias?: number;
+  private readonly getDefaultControls?: PlaylistChainOptions['getDefaultControls'];
+  private readonly randomFn: () => number;
   private readonly logger?: LogBuffer;
 
   constructor(
@@ -86,27 +184,110 @@ export class PlaylistChainService {
     private readonly listenBrainzClient: ListenBrainzClient,
     options: PlaylistChainOptions = {},
   ) {
-    this.similarLimit = options.similarLimit ?? 100;
+    this.explicitSimilarLimit = options.similarLimit;
     this.requestDelayMs = options.requestDelayMs ?? 150;
     this.maxLimit = options.maxLimit ?? 200;
-    this.artistCooldown = options.artistCooldown ?? 2;
+    this.explicitArtistCooldown = options.artistCooldown;
+    this.explicitDiscoveryBias = options.discoveryBias;
+    this.getDefaultControls = options.getDefaultControls;
+    this.randomFn = options.randomFn ?? Math.random;
     this.logger = options.logger;
   }
 
-  private isArtistOnCooldown(artist: string, recentArtists: string[]): boolean {
-    if (this.artistCooldown <= 0 || recentArtists.length === 0) return false;
+  private resolveRunConfig(overrides: ChainControlOptions): ResolvedChainConfig {
+    const defaults = this.getDefaultControls?.();
+
+    const rawCooldown =
+      overrides.artistCooldown ??
+      this.explicitArtistCooldown ??
+      defaults?.artistCooldown ??
+      2;
+    const artistCooldown = Math.floor(Number(rawCooldown));
+    if (!Number.isFinite(artistCooldown) || artistCooldown < 0 || artistCooldown > 20) {
+      throw new Error('artistCooldown must be an integer between 0 and 20.');
+    }
+
+    const rawBias =
+      overrides.discoveryBias ??
+      this.explicitDiscoveryBias ??
+      defaults?.discoveryBias ??
+      0;
+    const discoveryBias = Number(rawBias);
+    if (!Number.isFinite(discoveryBias) || discoveryBias < 0 || discoveryBias > 1) {
+      throw new Error('discoveryBias must be a number between 0 and 1.');
+    }
+
+    const rawSimilarLimit =
+      overrides.similarLimit ??
+      this.explicitSimilarLimit ??
+      defaults?.similarLimit ??
+      100;
+    const similarLimit = Math.floor(Number(rawSimilarLimit));
+    if (!Number.isFinite(similarLimit) || similarLimit < 1 || similarLimit > 200) {
+      throw new Error('similarLimit must be an integer between 1 and 200.');
+    }
+
+    return {
+      artistCooldown,
+      discoveryBias,
+      similarLimit,
+      filters: normalizeFilters(overrides.filters),
+    };
+  }
+
+  private isArtistOnCooldown(
+    artist: string,
+    recentArtists: string[],
+    artistCooldown: number,
+  ): boolean {
+    if (artistCooldown <= 0 || recentArtists.length === 0) return false;
     const norm = normalizeExact(artist);
     return norm ? recentArtists.includes(norm) : false;
   }
 
-  private pushRecentArtist(recentArtists: string[], artist: string): void {
-    if (this.artistCooldown <= 0) return;
+  private pushRecentArtist(
+    recentArtists: string[],
+    artist: string,
+    artistCooldown: number,
+  ): void {
+    if (artistCooldown <= 0) return;
     const norm = normalizeExact(artist);
     if (!norm) return;
     recentArtists.push(norm);
-    while (recentArtists.length > this.artistCooldown) {
+    while (recentArtists.length > artistCooldown) {
       recentArtists.shift();
     }
+  }
+
+  private selectCandidate<T extends { track: LibraryTrack; score: number }>(
+    candidates: T[],
+    discoveryBias: number,
+    usedArtistCounts: ReadonlyMap<string, number>,
+  ): T | null {
+    if (candidates.length === 0) return null;
+    if (discoveryBias <= 0 || candidates.length === 1) {
+      return candidates[0]!;
+    }
+
+    const exponent = Math.max(0.25, 2 - discoveryBias * 1.5);
+    const weights = candidates.map((cand, index) => {
+      const normArtist = normalizeExact(cand.track.artist);
+      const priorCount = normArtist ? (usedArtistCounts.get(normArtist) ?? 0) : 0;
+      const artistPenalty = priorCount > 0 ? discoveryBias * 0.4 * Math.min(priorCount, 3) : 0;
+      const rankFactor = 1 / (1 + index * (0.35 * (1 - discoveryBias * 0.7)));
+      const effective = Math.max(0.03, (cand.score * rankFactor) - artistPenalty);
+      return Math.pow(effective, exponent);
+    });
+
+    const totalWeight = weights.reduce((sum, w) => sum + w, 0);
+    if (totalWeight <= 0) return candidates[0]!;
+
+    let roll = this.randomFn() * totalWeight;
+    for (let i = 0; i < candidates.length; i += 1) {
+      roll -= weights[i]!;
+      if (roll <= 0) return candidates[i]!;
+    }
+    return candidates[candidates.length - 1]!;
   }
 
   private matchSimilarRecordings(
@@ -114,18 +295,23 @@ export class PlaylistChainService {
     usedRatingKeys: Set<string>,
     usedCanonicalKeys: Set<string>,
     recentArtists: string[],
+    usedArtistCounts: ReadonlyMap<string, number>,
+    config: ResolvedChainConfig,
   ): {
     freshMatch: { track: LibraryTrack; score: number; rank: number } | null;
     cooldownFallback: { track: LibraryTrack; score: number; rank: number } | null;
     checked: number;
     skippedMissing: number;
     skippedDuplicate: number;
+    skippedFiltered: number;
   } {
-    let freshMatch: { track: LibraryTrack; score: number; rank: number } | null = null;
+    const poolSize = config.discoveryBias > 0 ? 1 + Math.round(config.discoveryBias * 7) : 1;
+    const freshPool: Array<{ track: LibraryTrack; score: number; rank: number }> = [];
     let cooldownFallback: { track: LibraryTrack; score: number; rank: number } | null = null;
     let checked = 0;
     let skippedMissing = 0;
     let skippedDuplicate = 0;
+    let skippedFiltered = 0;
 
     for (let i = 0; i < similar.length; i += 1) {
       const candidate = similar[i]!;
@@ -166,19 +352,39 @@ export class PlaylistChainService {
         localMatch = { ...localMatch, mbid: candidate.mbid };
       }
 
+      if (!matchesFilters(localMatch, config.filters)) {
+        skippedFiltered += 1;
+        continue;
+      }
+
       const picked = { track: localMatch, score: candidate.match, rank: i + 1 };
-      if (this.isArtistOnCooldown(localMatch.artist, recentArtists)) {
+      if (this.isArtistOnCooldown(localMatch.artist, recentArtists, config.artistCooldown)) {
         if (!cooldownFallback) {
           cooldownFallback = picked;
         }
         continue;
       }
 
-      freshMatch = picked;
-      break;
+      freshPool.push(picked);
+      if (freshPool.length >= poolSize) {
+        break;
+      }
     }
 
-    return { freshMatch, cooldownFallback, checked, skippedMissing, skippedDuplicate };
+    const freshMatch = this.selectCandidate(
+      freshPool,
+      config.discoveryBias,
+      usedArtistCounts,
+    );
+
+    return {
+      freshMatch,
+      cooldownFallback,
+      checked,
+      skippedMissing,
+      skippedDuplicate,
+      skippedFiltered,
+    };
   }
 
   private computeAnchorAffinity(anchor: LibraryTrack, candidate: LibraryTrack): number {
@@ -210,10 +416,13 @@ export class PlaylistChainService {
     usedRatingKeys: Set<string>;
     usedCanonicalKeys: Set<string>;
     recentArtists: string[];
+    usedArtistCounts: ReadonlyMap<string, number>;
+    config: ResolvedChainConfig;
     signal?: AbortSignal;
   }): Promise<{
     freshMatch: { track: LibraryTrack; score: number; rank: number; source: string } | null;
     cooldownFallback: { track: LibraryTrack; score: number; rank: number; source: string } | null;
+    skippedFiltered: number;
   }> {
     let artistMbid = params.currentSeed.artistMbid;
     if (!artistMbid) {
@@ -227,22 +436,25 @@ export class PlaylistChainService {
     }
 
     if (!artistMbid) {
-      return { freshMatch: null, cooldownFallback: null };
+      return { freshMatch: null, cooldownFallback: null, skippedFiltered: 0 };
     }
 
     let similarArtists;
     try {
       similarArtists = await this.listenBrainzClient.getSimilarArtists({
         artistMbid,
-        limit: this.similarLimit,
+        limit: params.config.similarLimit,
         signal: params.signal,
       });
     } catch {
-      return { freshMatch: null, cooldownFallback: null };
+      return { freshMatch: null, cooldownFallback: null, skippedFiltered: 0 };
     }
 
-    let freshMatch: { track: LibraryTrack; score: number; rank: number; source: string } | null = null;
+    const poolSize =
+      params.config.discoveryBias > 0 ? 1 + Math.round(params.config.discoveryBias * 5) : 1;
+    const freshPool: Array<{ track: LibraryTrack; score: number; rank: number; source: string }> = [];
     let cooldownFallback: { track: LibraryTrack; score: number; rank: number; source: string } | null = null;
+    let skippedFiltered = 0;
 
     for (let i = 0; i < similarArtists.length; i += 1) {
       const artistCand = similarArtists[i]!;
@@ -252,9 +464,15 @@ export class PlaylistChainService {
         15,
       );
 
+      let bestForArtist: { track: LibraryTrack; score: number; rank: number; source: string } | null = null;
+
       for (const track of localTracks) {
         const canonical = buildCanonicalTrackKey(track.artist, track.title);
         if (params.usedCanonicalKeys.has(canonical)) continue;
+        if (!matchesFilters(track, params.config.filters)) {
+          skippedFiltered += 1;
+          continue;
+        }
 
         const score = Math.min(
           1,
@@ -262,22 +480,31 @@ export class PlaylistChainService {
         );
         const picked = { track, score, rank: i + 1, source: 'ListenBrainz similar-artists' };
 
-        if (this.isArtistOnCooldown(track.artist, params.recentArtists)) {
+        if (this.isArtistOnCooldown(track.artist, params.recentArtists, params.config.artistCooldown)) {
           if (!cooldownFallback || picked.score > cooldownFallback.score) {
             cooldownFallback = picked;
           }
           continue;
         }
 
-        if (!freshMatch || picked.score > freshMatch.score) {
-          freshMatch = picked;
+        if (!bestForArtist || picked.score > bestForArtist.score) {
+          bestForArtist = picked;
         }
       }
 
-      if (freshMatch) break;
+      if (bestForArtist) {
+        freshPool.push(bestForArtist);
+        if (freshPool.length >= poolSize) break;
+      }
     }
 
-    return { freshMatch, cooldownFallback };
+    const freshMatch = this.selectCandidate(
+      freshPool,
+      params.config.discoveryBias,
+      params.usedArtistCounts,
+    );
+
+    return { freshMatch, cooldownFallback, skippedFiltered };
   }
 
   private tryLocalMetadataTier(params: {
@@ -286,9 +513,12 @@ export class PlaylistChainService {
     usedRatingKeys: Set<string>;
     usedCanonicalKeys: Set<string>;
     recentArtists: string[];
+    usedArtistCounts: ReadonlyMap<string, number>;
+    config: ResolvedChainConfig;
   }): {
     freshMatch: { track: LibraryTrack; score: number; rank: number; source: string } | null;
     cooldownFallback: { track: LibraryTrack; score: number; rank: number; source: string } | null;
+    skippedFiltered: number;
   } {
     const hasAnchorTags =
       params.anchorSeed.genres.length > 0 ||
@@ -297,24 +527,32 @@ export class PlaylistChainService {
       params.anchorSeed.year !== null;
 
     const primarySeed = hasAnchorTags ? params.anchorSeed : params.currentSeed;
+    const candidateLimit = params.config.filters.active ? 200 : 40;
     const candidates = this.trackRepo.findTracksByMetadataSimilarity(
       primarySeed,
       params.usedRatingKeys,
-      40,
+      candidateLimit,
     );
 
     if (candidates.length === 0) {
-      return { freshMatch: null, cooldownFallback: null };
+      return { freshMatch: null, cooldownFallback: null, skippedFiltered: 0 };
     }
 
     const maxScore = candidates[0]!.score || 1;
-    let freshMatch: { track: LibraryTrack; score: number; rank: number; source: string } | null = null;
+    const poolSize =
+      params.config.discoveryBias > 0 ? 1 + Math.round(params.config.discoveryBias * 7) : 1;
+    const freshPool: Array<{ track: LibraryTrack; score: number; rank: number; source: string }> = [];
     let cooldownFallback: { track: LibraryTrack; score: number; rank: number; source: string } | null = null;
+    let skippedFiltered = 0;
 
     for (let i = 0; i < candidates.length; i += 1) {
       const { track, score } = candidates[i]!;
       const canonical = buildCanonicalTrackKey(track.artist, track.title);
       if (params.usedCanonicalKeys.has(canonical)) continue;
+      if (!matchesFilters(track, params.config.filters)) {
+        skippedFiltered += 1;
+        continue;
+      }
 
       const normalizedScore = Math.min(1, Math.max(0, score / maxScore));
       const picked = {
@@ -324,18 +562,24 @@ export class PlaylistChainService {
         source: 'local Plex metadata',
       };
 
-      if (this.isArtistOnCooldown(track.artist, params.recentArtists)) {
+      if (this.isArtistOnCooldown(track.artist, params.recentArtists, params.config.artistCooldown)) {
         if (!cooldownFallback) {
           cooldownFallback = picked;
         }
         continue;
       }
 
-      freshMatch = picked;
-      break;
+      freshPool.push(picked);
+      if (freshPool.length >= poolSize) break;
     }
 
-    return { freshMatch, cooldownFallback };
+    const freshMatch = this.selectCandidate(
+      freshPool,
+      params.config.discoveryBias,
+      params.usedArtistCounts,
+    );
+
+    return { freshMatch, cooldownFallback, skippedFiltered };
   }
 
   private toLibraryTrack(track: PlaylistTrack): LibraryTrack {
@@ -372,6 +616,7 @@ export class PlaylistChainService {
    * 5. Repeat until `limit` is reached, cancelled, or no further local matches exist.
    */
   async generatePlaylist(params: GeneratePlaylistParams): Promise<GeneratePlaylistResult> {
+    const config = this.resolveRunConfig(params);
     const seedTrack = this.trackRepo.getByRatingKey(params.seedRatingKey);
     if (!seedTrack) {
       throw new Error(`Seed track (${params.seedRatingKey}) was not found in the local Plex library.`);
@@ -412,7 +657,11 @@ export class PlaylistChainService {
       buildCanonicalTrackKey(seedTrack.artist, seedTrack.title),
     ]);
     const recentArtists: string[] = [];
-    this.pushRecentArtist(recentArtists, seedTrack.artist);
+    this.pushRecentArtist(recentArtists, seedTrack.artist, config.artistCooldown);
+
+    const usedArtistCounts = new Map<string, number>();
+    const seedNormArtist = normalizeExact(seedTrack.artist);
+    if (seedNormArtist) usedArtistCounts.set(seedNormArtist, 1);
 
     params.onEvent?.({
       type: 'started',
@@ -430,7 +679,7 @@ export class PlaylistChainService {
 
     this.logger?.info(
       'playlist-chain',
-      `Building "${playlistName}" (target ${targetLimit}) from "${seedTrack.title}" by ${seedTrack.artist} (mbid: ${seedTrack.mbid ?? 'none'})`,
+      `Building "${playlistName}" (target ${targetLimit}, cooldown=${config.artistCooldown}, bias=${config.discoveryBias}) from "${seedTrack.title}" by ${seedTrack.artist} (mbid: ${seedTrack.mbid ?? 'none'})`,
     );
 
     return this.runChainLoop({
@@ -442,6 +691,8 @@ export class PlaylistChainService {
       usedRatingKeys,
       usedCanonicalKeys,
       recentArtists,
+      usedArtistCounts,
+      config,
       completionStatus: () => 'draft',
       onEvent: params.onEvent,
       signal: params.signal,
@@ -453,6 +704,7 @@ export class PlaylistChainService {
    * dead-ended, cancelled, or imported), preserving deduplication and artist cooldown state.
    */
   async continuePlaylist(params: ContinuePlaylistParams): Promise<GeneratePlaylistResult> {
+    const config = this.resolveRunConfig(params);
     const playlist = this.playlistRepo.getPlaylist(params.playlistId);
     if (!playlist) {
       throw new Error(`Playlist #${params.playlistId} not found.`);
@@ -518,15 +770,20 @@ export class PlaylistChainService {
 
     const usedRatingKeys = new Set<string>();
     const usedCanonicalKeys = new Set<string>();
+    const usedArtistCounts = new Map<string, number>();
     for (const track of playlist.tracks) {
       usedRatingKeys.add(track.ratingKey);
       usedCanonicalKeys.add(buildCanonicalTrackKey(track.artist, track.title));
+      const normArtist = normalizeExact(track.artist);
+      if (normArtist) {
+        usedArtistCounts.set(normArtist, (usedArtistCounts.get(normArtist) ?? 0) + 1);
+      }
     }
 
     const recentArtists: string[] = [];
-    if (this.artistCooldown > 0) {
-      for (const track of playlist.tracks.slice(-this.artistCooldown)) {
-        this.pushRecentArtist(recentArtists, track.artist);
+    if (config.artistCooldown > 0) {
+      for (const track of playlist.tracks.slice(-config.artistCooldown)) {
+        this.pushRecentArtist(recentArtists, track.artist, config.artistCooldown);
       }
     }
 
@@ -571,6 +828,8 @@ export class PlaylistChainService {
       usedRatingKeys,
       usedCanonicalKeys,
       recentArtists,
+      usedArtistCounts,
+      config,
       fallbackSeeds,
       completionStatus: (addedCount) => {
         if (playlist.plexPlaylistId) {
@@ -597,6 +856,8 @@ export class PlaylistChainService {
     usedRatingKeys: Set<string>;
     usedCanonicalKeys: Set<string>;
     recentArtists: string[];
+    usedArtistCounts: Map<string, number>;
+    config: ResolvedChainConfig;
     fallbackSeeds?: LibraryTrack[];
     completionStatus: (addedCount: number) => PlaylistStatus;
     onEvent?: (event: ChainStepEvent) => void;
@@ -608,6 +869,8 @@ export class PlaylistChainService {
       usedRatingKeys,
       usedCanonicalKeys,
       recentArtists,
+      usedArtistCounts,
+      config,
       targetLimit,
     } = params;
     const fallbackSeeds = params.fallbackSeeds ? [...params.fallbackSeeds] : [];
@@ -619,6 +882,7 @@ export class PlaylistChainService {
     let totalCandidatesChecked = 0;
     let totalSkippedMissing = 0;
     let totalSkippedDuplicate = 0;
+    let totalSkippedFiltered = 0;
     let stopReason: ChainStopReason = 'limit_reached';
 
     try {
@@ -659,6 +923,7 @@ export class PlaylistChainService {
         let hopChecked = 0;
         let hopSkippedMissing = 0;
         let hopSkippedDuplicate = 0;
+        let hopSkippedFiltered = 0;
         let cooldownFallback: {
           track: LibraryTrack;
           score: number;
@@ -670,7 +935,7 @@ export class PlaylistChainService {
         if (seedMbid) {
           let similar = await this.listenBrainzClient.getSimilarTracks({
             mbid: seedMbid,
-            limit: this.similarLimit,
+            limit: config.similarLimit,
             signal: params.signal,
           });
 
@@ -687,7 +952,7 @@ export class PlaylistChainService {
             if (fallbackMbid && fallbackMbid !== seedMbid) {
               const fallbackSimilar = await this.listenBrainzClient.getSimilarTracks({
                 mbid: fallbackMbid,
-                limit: this.similarLimit,
+                limit: config.similarLimit,
                 signal: params.signal,
               });
               if (fallbackSimilar.length > 0) {
@@ -709,13 +974,17 @@ export class PlaylistChainService {
               usedRatingKeys,
               usedCanonicalKeys,
               recentArtists,
+              usedArtistCounts,
+              config,
             );
             hopChecked += res.checked;
             hopSkippedMissing += res.skippedMissing;
             hopSkippedDuplicate += res.skippedDuplicate;
+            hopSkippedFiltered += res.skippedFiltered;
             totalCandidatesChecked += res.checked;
             totalSkippedMissing += res.skippedMissing;
             totalSkippedDuplicate += res.skippedDuplicate;
+            totalSkippedFiltered += res.skippedFiltered;
 
             if (res.freshMatch) {
               matchedNext = res.freshMatch.track;
@@ -736,7 +1005,7 @@ export class PlaylistChainService {
           try {
             const mlhdSimilar = await this.listenBrainzClient.getMlhdSimilarTracks({
               mbid: seedMbid,
-              limit: this.similarLimit,
+              limit: config.similarLimit,
               signal: params.signal,
             });
             if (mlhdSimilar.length > 0) {
@@ -745,13 +1014,17 @@ export class PlaylistChainService {
                 usedRatingKeys,
                 usedCanonicalKeys,
                 recentArtists,
+                usedArtistCounts,
+                config,
               );
               hopChecked += res.checked;
               hopSkippedMissing += res.skippedMissing;
               hopSkippedDuplicate += res.skippedDuplicate;
+              hopSkippedFiltered += res.skippedFiltered;
               totalCandidatesChecked += res.checked;
               totalSkippedMissing += res.skippedMissing;
               totalSkippedDuplicate += res.skippedDuplicate;
+              totalSkippedFiltered += res.skippedFiltered;
 
               if (res.freshMatch) {
                 matchedNext = res.freshMatch.track;
@@ -775,8 +1048,12 @@ export class PlaylistChainService {
             usedRatingKeys,
             usedCanonicalKeys,
             recentArtists,
+            usedArtistCounts,
+            config,
             signal: params.signal,
           });
+          hopSkippedFiltered += artistTier.skippedFiltered;
+          totalSkippedFiltered += artistTier.skippedFiltered;
           if (artistTier.freshMatch) {
             matchedNext = artistTier.freshMatch.track;
             matchedScore = artistTier.freshMatch.score;
@@ -795,7 +1072,11 @@ export class PlaylistChainService {
             usedRatingKeys,
             usedCanonicalKeys,
             recentArtists,
+            usedArtistCounts,
+            config,
           });
+          hopSkippedFiltered += localTier.skippedFiltered;
+          totalSkippedFiltered += localTier.skippedFiltered;
           if (localTier.freshMatch) {
             matchedNext = localTier.freshMatch.track;
             matchedScore = localTier.freshMatch.score;
@@ -843,6 +1124,7 @@ export class PlaylistChainService {
             candidatesChecked: hopChecked,
             skippedMissing: hopSkippedMissing,
             skippedDuplicate: hopSkippedDuplicate,
+            skippedFiltered: hopSkippedFiltered,
             stopReason: 'dead_end',
             message: `No more matching tracks found after "${currentSeed.title}" (${hopChecked} ListenBrainz candidates checked).`,
           });
@@ -863,7 +1145,11 @@ export class PlaylistChainService {
 
         usedRatingKeys.add(matchedNext.ratingKey);
         usedCanonicalKeys.add(buildCanonicalTrackKey(matchedNext.artist, matchedNext.title));
-        this.pushRecentArtist(recentArtists, matchedNext.artist);
+        this.pushRecentArtist(recentArtists, matchedNext.artist, config.artistCooldown);
+        const addedNormArtist = normalizeExact(matchedNext.artist);
+        if (addedNormArtist) {
+          usedArtistCounts.set(addedNormArtist, (usedArtistCounts.get(addedNormArtist) ?? 0) + 1);
+        }
         currentCount += 1;
         addedCount += 1;
 
@@ -872,7 +1158,7 @@ export class PlaylistChainService {
 
         this.logger?.info(
           'playlist-chain',
-          `Hop #${hopsPerformed}: Added "${matchedNext.title}" by ${matchedNext.artist} via ${matchSource} (rank #${matchedRank}, skipped ${hopSkippedMissing} missing, ${hopSkippedDuplicate} dup).`,
+          `Hop #${hopsPerformed}: Added "${matchedNext.title}" by ${matchedNext.artist} via ${matchSource} (rank #${matchedRank}, skipped ${hopSkippedMissing} missing, ${hopSkippedDuplicate} dup${hopSkippedFiltered > 0 ? `, ${hopSkippedFiltered} filtered` : ''}).`,
         );
 
         params.onEvent?.({
@@ -889,6 +1175,7 @@ export class PlaylistChainService {
           candidatesChecked: hopChecked,
           skippedMissing: hopSkippedMissing,
           skippedDuplicate: hopSkippedDuplicate,
+          skippedFiltered: hopSkippedFiltered,
           message: `Added #${currentCount}: "${matchedNext.title}" by ${matchedNext.artist} (${matchSource} #${matchedRank})`,
         });
       }
@@ -951,6 +1238,7 @@ export class PlaylistChainService {
       totalCandidatesChecked,
       totalSkippedMissing,
       totalSkippedDuplicate,
+      totalSkippedFiltered,
     };
   }
 }

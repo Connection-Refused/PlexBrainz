@@ -4,12 +4,89 @@ import type { PlaylistRepo } from '../db/playlistRepo.js';
 import type { PlaylistChainService } from '../services/playlistChain.js';
 import { PlaylistSyncError, type PlaylistSyncService } from '../services/playlistSync.js';
 import { PlexClientError } from '../services/plexClient.js';
-import type { ContinueChainRequest, GeneratePlaylistRequest } from '../../shared/types.js';
+import type {
+  ChainControlOptions,
+  ChainFilters,
+  ContinueChainRequest,
+  GeneratePlaylistRequest,
+} from '../../shared/types.js';
 
 function parseIdParam(raw: unknown): number | null {
   const n = Number(raw);
   if (!Number.isInteger(n) || n <= 0) return null;
   return n;
+}
+
+function parseStringArray(raw: unknown): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error('Filter tag lists must be arrays of strings.');
+  }
+  return raw.map((item) => (typeof item === 'string' ? item.trim() : '')).filter(Boolean);
+}
+
+function parseOptionalYear(raw: unknown, label: string): number | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null || raw === '') return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1000 || n > 3000) {
+    throw new Error(`${label} must be a 4-digit year.`);
+  }
+  return n;
+}
+
+function parseChainControls(body: Partial<ChainControlOptions>): ChainControlOptions {
+  const controls: ChainControlOptions = {};
+
+  if (body.artistCooldown !== undefined) {
+    const n = Number(body.artistCooldown);
+    if (!Number.isInteger(n) || n < 0 || n > 20) {
+      throw new Error('artistCooldown must be an integer between 0 and 20.');
+    }
+    controls.artistCooldown = n;
+  }
+
+  if (body.discoveryBias !== undefined) {
+    const n = Number(body.discoveryBias);
+    if (!Number.isFinite(n) || n < 0 || n > 1) {
+      throw new Error('discoveryBias must be a number between 0 and 1.');
+    }
+    controls.discoveryBias = n;
+  }
+
+  if (body.similarLimit !== undefined) {
+    const n = Number(body.similarLimit);
+    if (!Number.isInteger(n) || n < 1 || n > 200) {
+      throw new Error('similarLimit must be an integer between 1 and 200.');
+    }
+    controls.similarLimit = n;
+  }
+
+  if (body.filters !== undefined && body.filters !== null) {
+    if (typeof body.filters !== 'object' || Array.isArray(body.filters)) {
+      throw new Error('filters must be an object.');
+    }
+    const rawFilters = body.filters as ChainFilters;
+    const filters: ChainFilters = {
+      genres: parseStringArray(rawFilters.genres),
+      styles: parseStringArray(rawFilters.styles),
+      moods: parseStringArray(rawFilters.moods),
+      yearMin: parseOptionalYear(rawFilters.yearMin, 'yearMin'),
+      yearMax: parseOptionalYear(rawFilters.yearMax, 'yearMax'),
+    };
+    if (
+      filters.yearMin !== undefined &&
+      filters.yearMin !== null &&
+      filters.yearMax !== undefined &&
+      filters.yearMax !== null &&
+      filters.yearMin > filters.yearMax
+    ) {
+      throw new Error('yearMin cannot be greater than yearMax.');
+    }
+    controls.filters = filters;
+  }
+
+  return controls;
 }
 
 export function createPlaylistsRouter(deps: {
@@ -121,6 +198,14 @@ export function createPlaylistsRouter(deps: {
       return;
     }
 
+    let controls: ChainControlOptions;
+    try {
+      controls = parseChainControls(body);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+
     const wantsStream =
       req.query.stream === '1' ||
       (typeof req.headers.accept === 'string' && req.headers.accept.includes('text/event-stream'));
@@ -149,6 +234,7 @@ export function createPlaylistsRouter(deps: {
           seedRatingKey,
           limit,
           name,
+          ...controls,
           signal: abortController.signal,
           onEvent: (event) => writeEvent('progress', event),
         });
@@ -170,6 +256,7 @@ export function createPlaylistsRouter(deps: {
         seedRatingKey,
         limit,
         name,
+        ...controls,
         signal: abortController.signal,
       });
       res.status(201).json(result);
@@ -221,6 +308,14 @@ export function createPlaylistsRouter(deps: {
       return;
     }
 
+    let controls: ChainControlOptions;
+    try {
+      controls = parseChainControls(body);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+
     const wantsStream =
       req.query.stream === '1' ||
       (typeof req.headers.accept === 'string' && req.headers.accept.includes('text/event-stream'));
@@ -251,6 +346,7 @@ export function createPlaylistsRouter(deps: {
           targetLimit,
           seedRatingKey,
           fallbackToEarlierTracks,
+          ...controls,
           signal: abortController.signal,
           onEvent: (event) => writeEvent('progress', event),
         });
@@ -274,6 +370,7 @@ export function createPlaylistsRouter(deps: {
         targetLimit,
         seedRatingKey,
         fallbackToEarlierTracks,
+        ...controls,
         signal: abortController.signal,
       });
       res.json(result);

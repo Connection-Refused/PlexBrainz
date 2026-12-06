@@ -7,6 +7,7 @@ import type {
 } from '../../../shared/types';
 import { fetchPlexSections, testPlexConnection } from '../api';
 import { AlertIcon, CheckCircleIcon, CloseIcon, EyeIcon, EyeOffIcon } from './Icons';
+import { formatDiscoveryBiasLabel } from './ChainControlsPanel';
 
 interface SettingsDialogProps {
   open: boolean;
@@ -49,6 +50,9 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
   const [showPlexToken, setShowPlexToken] = useState(false);
   const [syncIntervalMinutes, setSyncIntervalMinutes] = useState(60);
   const [selectedSectionIds, setSelectedSectionIds] = useState<string[]>([]);
+  const [defaultArtistCooldown, setDefaultArtistCooldown] = useState(2);
+  const [defaultDiscoveryBias, setDefaultDiscoveryBias] = useState(0);
+  const [defaultSimilarLimit, setDefaultSimilarLimit] = useState(100);
 
   const [sections, setSections] = useState<PlexMusicSection[]>([]);
   const [testing, setTesting] = useState(false);
@@ -72,6 +76,9 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
         setShowPlexToken(false);
         setSyncIntervalMinutes(settings.syncIntervalMinutes);
         setSelectedSectionIds(settings.plexSectionIds);
+        setDefaultArtistCooldown(settings.defaultArtistCooldown);
+        setDefaultDiscoveryBias(settings.defaultDiscoveryBias);
+        setDefaultSimilarLimit(settings.defaultSimilarLimit);
         setUrlError(null);
         setSaveError(null);
         setTestResult(null);
@@ -141,6 +148,9 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
         plexToken: plexToken.trim() || undefined,
         plexSectionIds: selectedSectionIds,
         syncIntervalMinutes,
+        defaultArtistCooldown,
+        defaultDiscoveryBias,
+        defaultSimilarLimit,
       });
       onClose();
     } catch (err) {
@@ -352,6 +362,78 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
               ))}
             </select>
           </div>
+
+          <fieldset>
+            <legend>Default Chaining Controls</legend>
+            <p className="field-hint" style={{ marginBottom: '0.65rem' }}>
+              Used as the starting values when building or continuing playlists. You can still
+              override them per run.
+            </p>
+            <div className="chain-controls-grid">
+              <div className="form-group">
+                <label htmlFor="settings-default-cooldown">Artist cooldown (hops)</label>
+                <input
+                  id="settings-default-cooldown"
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  max={20}
+                  step={1}
+                  value={defaultArtistCooldown}
+                  onChange={(e) => {
+                    const parsed = Math.floor(Number(e.target.value));
+                    if (Number.isFinite(parsed)) {
+                      setDefaultArtistCooldown(Math.min(20, Math.max(0, parsed)));
+                    }
+                  }}
+                />
+              </div>
+
+              <div className="form-group">
+                <label htmlFor="settings-default-similar-limit">Candidates per hop</label>
+                <input
+                  id="settings-default-similar-limit"
+                  type="number"
+                  inputMode="numeric"
+                  min={20}
+                  max={200}
+                  step={20}
+                  value={defaultSimilarLimit}
+                  onChange={(e) => {
+                    const parsed = Math.floor(Number(e.target.value));
+                    if (Number.isFinite(parsed)) {
+                      setDefaultSimilarLimit(Math.min(200, Math.max(20, parsed)));
+                    }
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="form-group" style={{ marginTop: '0.5rem' }}>
+              <div className="slider-header">
+                <label htmlFor="settings-default-bias">Default discovery bias</label>
+                <span className="field-hint" style={{ fontWeight: 500 }}>
+                  {formatDiscoveryBiasLabel(defaultDiscoveryBias)}
+                </span>
+              </div>
+              <input
+                id="settings-default-bias"
+                className="chain-range-slider"
+                type="range"
+                min={0}
+                max={100}
+                step={25}
+                value={Math.round(defaultDiscoveryBias * 100)}
+                aria-valuetext={formatDiscoveryBiasLabel(defaultDiscoveryBias)}
+                onChange={(e) => {
+                  const pct = Number(e.target.value);
+                  if (Number.isFinite(pct)) {
+                    setDefaultDiscoveryBias(Math.min(1, Math.max(0, pct / 100)));
+                  }
+                }}
+              />
+            </div>
+          </fieldset>
         </form>
 
         <div className="dialog-footer">

@@ -242,6 +242,9 @@ describe('PlexBrainz HTTP API Integration', () => {
         plexUrl: 'http://plex.mock:32400/',
         plexToken: 'my-secret-token',
         syncIntervalMinutes: 120,
+        defaultArtistCooldown: 3,
+        defaultDiscoveryBias: 0.5,
+        defaultSimilarLimit: 80,
       }),
     });
     assert.equal(saveRes.status, 200);
@@ -251,6 +254,9 @@ describe('PlexBrainz HTTP API Integration', () => {
     assert.equal(savedData.settings.plexUrl, 'http://plex.mock:32400');
     assert.equal(savedData.settings.hasPlexToken, true);
     assert.equal(savedData.settings.syncIntervalMinutes, 120);
+    assert.equal(savedData.settings.defaultArtistCooldown, 3);
+    assert.equal(savedData.settings.defaultDiscoveryBias, 0.5);
+    assert.equal(savedData.settings.defaultSimilarLimit, 80);
     assert.equal('plexToken' in savedData.settings, false);
 
     // 3. Test Plex connection endpoint
@@ -287,11 +293,40 @@ describe('PlexBrainz HTTP API Integration', () => {
     assert.equal(artRes.status, 200);
     assert.equal(artRes.headers.get('content-type'), 'image/png');
 
-    // 6. Generate sequential playlist via JSON endpoint
+    // 5b. Library filter options endpoint returns available metadata
+    const filtersRes = await fetch(`${baseUrl}/api/library/filters`);
+    assert.equal(filtersRes.status, 200);
+    const filtersBody = (await filtersRes.json()) as {
+      filters: { genres: string[]; styles: string[]; moods: string[]; yearMin: number | null; yearMax: number | null };
+    };
+    assert.ok(Array.isArray(filtersBody.filters.genres));
+    assert.ok(Array.isArray(filtersBody.filters.styles));
+    assert.ok(Array.isArray(filtersBody.filters.moods));
+
+    // 5c. Invalid chaining controls are rejected with 400
+    const badChainRes = await fetch(`${baseUrl}/api/playlists/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        seedRatingKey: '10',
+        limit: 3,
+        artistCooldown: -1,
+      }),
+    });
+    assert.equal(badChainRes.status, 400);
+
+    // 6. Generate sequential playlist via JSON endpoint with explicit chaining controls
     const genRes = await fetch(`${baseUrl}/api/playlists/generate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ seedRatingKey: '10', limit: 3, name: 'Synthwave Night' }),
+      body: JSON.stringify({
+        seedRatingKey: '10',
+        limit: 3,
+        name: 'Synthwave Night',
+        artistCooldown: 0,
+        discoveryBias: 0,
+        similarLimit: 100,
+      }),
     });
     assert.equal(genRes.status, 201);
     const genBody = (await genRes.json()) as { playlist: PlaylistDetail; stopReason: string };
