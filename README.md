@@ -175,3 +175,8 @@ npm run build
     ├── playlistSync.test.ts     # Plex playlist creation, chunking & 404 recovery tests
     └── api.integration.test.ts  # End-to-end Express HTTP + SSE integration tests
 ```
+
+## License
+
+Licensed under the [MIT License](LICENSE).
+
