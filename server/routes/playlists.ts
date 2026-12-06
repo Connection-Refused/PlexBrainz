@@ -4,12 +4,89 @@ import type { PlaylistRepo } from '../db/playlistRepo.js';
 import type { PlaylistChainService } from '../services/playlistChain.js';
 import { PlaylistSyncError, type PlaylistSyncService } from '../services/playlistSync.js';
 import { PlexClientError } from '../services/plexClient.js';
-import type { GeneratePlaylistRequest } from '../../shared/types.js';
+import type {
+  ChainControlOptions,
+  ChainFilters,
+  ContinueChainRequest,
+  GeneratePlaylistRequest,
+} from '../../shared/types.js';
 
 function parseIdParam(raw: unknown): number | null {
   const n = Number(raw);
   if (!Number.isInteger(n) || n <= 0) return null;
   return n;
+}
+
+function parseStringArray(raw: unknown): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error('Filter tag lists must be arrays of strings.');
+  }
+  return raw.map((item) => (typeof item === 'string' ? item.trim() : '')).filter(Boolean);
+}
+
+function parseOptionalYear(raw: unknown, label: string): number | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null || raw === '') return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1000 || n > 3000) {
+    throw new Error(`${label} must be a 4-digit year.`);
+  }
+  return n;
+}
+
+function parseChainControls(body: Partial<ChainControlOptions>): ChainControlOptions {
+  const controls: ChainControlOptions = {};
+
+  if (body.artistCooldown !== undefined) {
+    const n = Number(body.artistCooldown);
+    if (!Number.isInteger(n) || n < 0 || n > 20) {
+      throw new Error('artistCooldown must be an integer between 0 and 20.');
+    }
+    controls.artistCooldown = n;
+  }
+
+  if (body.discoveryBias !== undefined) {
+    const n = Number(body.discoveryBias);
+    if (!Number.isFinite(n) || n < 0 || n > 1) {
+      throw new Error('discoveryBias must be a number between 0 and 1.');
+    }
+    controls.discoveryBias = n;
+  }
+
+  if (body.similarLimit !== undefined) {
+    const n = Number(body.similarLimit);
+    if (!Number.isInteger(n) || n < 1 || n > 200) {
+      throw new Error('similarLimit must be an integer between 1 and 200.');
+    }
+    controls.similarLimit = n;
+  }
+
+  if (body.filters !== undefined && body.filters !== null) {
+    if (typeof body.filters !== 'object' || Array.isArray(body.filters)) {
+      throw new Error('filters must be an object.');
+    }
+    const rawFilters = body.filters as ChainFilters;
+    const filters: ChainFilters = {
+      genres: parseStringArray(rawFilters.genres),
+      styles: parseStringArray(rawFilters.styles),
+      moods: parseStringArray(rawFilters.moods),
+      yearMin: parseOptionalYear(rawFilters.yearMin, 'yearMin'),
+      yearMax: parseOptionalYear(rawFilters.yearMax, 'yearMax'),
+    };
+    if (
+      filters.yearMin !== undefined &&
+      filters.yearMin !== null &&
+      filters.yearMax !== undefined &&
+      filters.yearMax !== null &&
+      filters.yearMin > filters.yearMax
+    ) {
+      throw new Error('yearMin cannot be greater than yearMax.');
+    }
+    controls.filters = filters;
+  }
+
+  return controls;
 }
 
 export function createPlaylistsRouter(deps: {
@@ -106,18 +183,65 @@ export function createPlaylistsRouter(deps: {
     res.json({ playlist });
   });
 
+  router.get('/:id/tags', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid playlist ID.' });
+      return;
+    }
+    const playlist = deps.playlistRepo.getPlaylist(id);
+    if (!playlist) {
+      res.status(404).json({ error: `Playlist #${id} not found.` });
+      return;
+    }
+    const ratingKeys = playlist.tracks.map((t) => t.ratingKey);
+    res.json({ tags: deps.trackRepo.getTagsForRatingKeys(ratingKeys) });
+  });
+
   router.post('/generate', async (req, res) => {
     const body = (req.body ?? {}) as Partial<GeneratePlaylistRequest>;
-    const seedRatingKey = typeof body.seedRatingKey === 'string' ? body.seedRatingKey.trim() : '';
+    const singleSeed = typeof body.seedRatingKey === 'string' ? body.seedRatingKey.trim() : '';
+
+    let seedRatingKeys: string[] = [];
+    if (body.seedRatingKeys !== undefined) {
+      if (!Array.isArray(body.seedRatingKeys) || !body.seedRatingKeys.every((k) => typeof k === 'string')) {
+        res.status(400).json({ error: 'seedRatingKeys must be an array of track ratingKey strings.' });
+        return;
+      }
+      seedRatingKeys = Array.from(new Set(body.seedRatingKeys.map((k) => k.trim()).filter(Boolean)));
+    } else if (singleSeed) {
+      seedRatingKeys = [singleSeed];
+    }
+
+    const seedRatingKey = seedRatingKeys[0] ?? singleSeed;
     const limit = Number(body.limit);
     const name = typeof body.name === 'string' ? body.name.trim() : undefined;
+    const seedMode = body.seedMode;
 
-    if (!seedRatingKey) {
-      res.status(400).json({ error: 'seedRatingKey is required.' });
+    if (seedRatingKeys.length === 0) {
+      res.status(400).json({ error: 'seedRatingKey or seedRatingKeys is required.' });
+      return;
+    }
+    if (seedMode !== undefined && seedMode !== 'blend' && seedMode !== 'bridge') {
+      res.status(400).json({ error: 'seedMode must be either "blend" or "bridge".' });
       return;
     }
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
       res.status(400).json({ error: 'limit must be an integer between 1 and 200.' });
+      return;
+    }
+    if (limit < seedRatingKeys.length) {
+      res.status(400).json({
+        error: `limit (${limit}) must be at least the number of selected seed tracks (${seedRatingKeys.length}).`,
+      });
+      return;
+    }
+
+    let controls: ChainControlOptions;
+    try {
+      controls = parseChainControls(body);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
       return;
     }
 
@@ -147,8 +271,11 @@ export function createPlaylistsRouter(deps: {
       try {
         const result = await deps.playlistChain.generatePlaylist({
           seedRatingKey,
+          seedRatingKeys,
+          seedMode,
           limit,
           name,
+          ...controls,
           signal: abortController.signal,
           onEvent: (event) => writeEvent('progress', event),
         });
@@ -168,8 +295,11 @@ export function createPlaylistsRouter(deps: {
     try {
       const result = await deps.playlistChain.generatePlaylist({
         seedRatingKey,
+        seedRatingKeys,
+        seedMode,
         limit,
         name,
+        ...controls,
         signal: abortController.signal,
       });
       res.status(201).json(result);
@@ -179,6 +309,123 @@ export function createPlaylistsRouter(deps: {
         message.includes('not found') ||
         message.includes('not configured') ||
         message.includes('must be an integer')
+          ? 400
+          : 502;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  router.post('/:id/continue', async (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid playlist ID.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Partial<ContinueChainRequest>;
+    const additionalTracks =
+      body.additionalTracks !== undefined ? Number(body.additionalTracks) : undefined;
+    const targetLimit = body.targetLimit !== undefined ? Number(body.targetLimit) : undefined;
+    const seedRatingKey =
+      typeof body.seedRatingKey === 'string' && body.seedRatingKey.trim()
+        ? body.seedRatingKey.trim()
+        : undefined;
+    const fallbackToEarlierTracks = Boolean(body.fallbackToEarlierTracks);
+
+    if (additionalTracks === undefined && targetLimit === undefined) {
+      res.status(400).json({ error: 'Either additionalTracks or targetLimit is required.' });
+      return;
+    }
+    if (
+      additionalTracks !== undefined &&
+      (!Number.isInteger(additionalTracks) || additionalTracks < 1 || additionalTracks > 200)
+    ) {
+      res.status(400).json({ error: 'additionalTracks must be an integer between 1 and 200.' });
+      return;
+    }
+    if (
+      targetLimit !== undefined &&
+      (!Number.isInteger(targetLimit) || targetLimit < 1 || targetLimit > 200)
+    ) {
+      res.status(400).json({ error: 'targetLimit must be an integer between 1 and 200.' });
+      return;
+    }
+
+    let controls: ChainControlOptions;
+    try {
+      controls = parseChainControls(body);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+
+    const wantsStream =
+      req.query.stream === '1' ||
+      (typeof req.headers.accept === 'string' && req.headers.accept.includes('text/event-stream'));
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    if (wantsStream) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+
+      const writeEvent = (eventName: string, payload: unknown) => {
+        if (!res.writableEnded) {
+          res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+        }
+      };
+
+      try {
+        const result = await deps.playlistChain.continuePlaylist({
+          playlistId: id,
+          additionalTracks,
+          targetLimit,
+          seedRatingKey,
+          fallbackToEarlierTracks,
+          ...controls,
+          signal: abortController.signal,
+          onEvent: (event) => writeEvent('progress', event),
+        });
+        writeEvent('done', result);
+      } catch (err) {
+        writeEvent('error', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        if (!res.writableEnded) {
+          res.end();
+        }
+      }
+      return;
+    }
+
+    try {
+      const result = await deps.playlistChain.continuePlaylist({
+        playlistId: id,
+        additionalTracks,
+        targetLimit,
+        seedRatingKey,
+        fallbackToEarlierTracks,
+        ...controls,
+        signal: abortController.signal,
+      });
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const status = message.includes('not found')
+        ? 404
+        : message.includes('no tracks') ||
+            message.includes('already has') ||
+            message.includes('must be') ||
+            message.includes('cannot exceed') ||
+            message.includes('required')
           ? 400
           : 502;
       res.status(status).json({ error: message });

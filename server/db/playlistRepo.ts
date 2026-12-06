@@ -6,11 +6,14 @@ import type {
   PlaylistStatus,
   PlaylistSummary,
   PlaylistTrack,
+  SeedChainMode,
 } from '../../shared/types.js';
 
 export interface CreatePlaylistInput {
   name: string;
   seedRatingKey: string | null;
+  seedRatingKeys?: string[];
+  seedMode?: SeedChainMode | null;
   targetLimit: number;
   status?: PlaylistStatus;
 }
@@ -31,6 +34,8 @@ interface PlaylistSummaryRow {
   id: number;
   name: string;
   seed_rating_key: string | null;
+  seed_rating_keys: string | null;
+  seed_mode: SeedChainMode | null;
   target_limit: number;
   status: PlaylistStatus;
   stop_reason: ChainStopReason | null;
@@ -57,11 +62,33 @@ interface PlaylistTrackRow {
   candidate_rank: number | null;
 }
 
+function parseSeedRatingKeys(raw: string | null | undefined, primarySeed: string | null): string[] {
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const list = parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+        if (list.length > 0) return list;
+      }
+    } catch {
+      // Ignore malformed JSON and fall back to primary seed
+    }
+  }
+  return primarySeed ? [primarySeed] : [];
+}
+
 function mapSummaryRow(row: PlaylistSummaryRow): PlaylistSummary {
+  const seedRatingKey = row.seed_rating_key ? String(row.seed_rating_key) : null;
+  const seedRatingKeys = parseSeedRatingKeys(row.seed_rating_keys, seedRatingKey);
+  const seedMode: SeedChainMode | null =
+    row.seed_mode ?? (seedRatingKeys.length > 1 ? 'blend' : seedRatingKey ? 'single' : null);
+
   return {
     id: Number(row.id),
     name: String(row.name),
-    seedRatingKey: row.seed_rating_key ? String(row.seed_rating_key) : null,
+    seedRatingKey,
+    seedRatingKeys,
+    seedMode,
     targetLimit: Number(row.target_limit),
     status: row.status,
     stopReason: row.stop_reason ?? null,
@@ -100,6 +127,8 @@ const SUMMARY_SELECT = `
     p.id,
     p.name,
     p.seed_rating_key,
+    p.seed_rating_keys,
+    p.seed_mode,
     p.target_limit,
     p.status,
     p.stop_reason,
@@ -119,12 +148,31 @@ export class PlaylistRepo {
   createPlaylist(input: CreatePlaylistInput): PlaylistDetail {
     const now = new Date().toISOString();
     const status = input.status ?? 'draft';
+    const seedRatingKeys =
+      input.seedRatingKeys && input.seedRatingKeys.length > 0
+        ? input.seedRatingKeys
+        : input.seedRatingKey
+          ? [input.seedRatingKey]
+          : [];
+    const primarySeed = input.seedRatingKey ?? seedRatingKeys[0] ?? null;
+    const seedMode =
+      input.seedMode ?? (seedRatingKeys.length > 1 ? 'blend' : primarySeed ? 'single' : null);
+
     const result = this.database.db
       .prepare(
-        `INSERT INTO playlists (name, seed_rating_key, target_limit, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO playlists (name, seed_rating_key, seed_rating_keys, seed_mode, target_limit, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(input.name.trim(), input.seedRatingKey, input.targetLimit, status, now, now);
+      .run(
+        input.name.trim(),
+        primarySeed,
+        JSON.stringify(seedRatingKeys),
+        seedMode,
+        input.targetLimit,
+        status,
+        now,
+        now,
+      );
 
     const id = Number(result.lastInsertRowid);
     const created = this.getPlaylist(id);
@@ -464,6 +512,7 @@ export class PlaylistRepo {
     id: number,
     patch: {
       name?: string;
+      targetLimit?: number;
       status?: PlaylistStatus;
       stopReason?: ChainStopReason | null;
       plexPlaylistId?: string | null;
@@ -475,6 +524,8 @@ export class PlaylistRepo {
 
     const now = new Date().toISOString();
     const nextName = patch.name !== undefined ? patch.name.trim() : existing.name;
+    const nextTargetLimit =
+      patch.targetLimit !== undefined ? patch.targetLimit : existing.targetLimit;
     let nextStatus = patch.status ?? existing.status;
     if (patch.name !== undefined && patch.name.trim() !== existing.name && patch.status === undefined) {
       if (existing.status === 'synced') {
@@ -493,6 +544,7 @@ export class PlaylistRepo {
       .prepare(
         `UPDATE playlists
          SET name = ?,
+             target_limit = ?,
              status = ?,
              stop_reason = ?,
              plex_playlist_id = ?,
@@ -502,6 +554,7 @@ export class PlaylistRepo {
       )
       .run(
         nextName,
+        nextTargetLimit,
         nextStatus,
         nextStopReason,
         nextPlexPlaylistId,

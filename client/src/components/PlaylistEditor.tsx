@@ -1,6 +1,18 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import type { LibraryTrack, PlaylistDetail } from '../../../shared/types';
-import { formatDuration, searchLibraryTracks } from '../api';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import type {
+  ContinueChainRequest,
+  LibraryFilterOptions,
+  LibraryTrack,
+  PlaylistDetail,
+  PublicSettings,
+} from '../../../shared/types';
+import { fetchPlaylistContextTags, formatDuration, searchLibraryTracks } from '../api';
+import {
+  ChainControlsPanel,
+  createInitialChainControls,
+  toChainControlOptions,
+  type ChainControlsValue,
+} from './ChainControlsPanel';
 import {
   AlertIcon,
   ArrowDownIcon,
@@ -16,12 +28,16 @@ import { TrackArt } from './TrackArt';
 
 interface PlaylistEditorProps {
   playlist: PlaylistDetail;
+  building: boolean;
   syncingToPlex: boolean;
   pullingFromPlex: boolean;
+  filterOptions: LibraryFilterOptions | null;
+  defaultControls: PublicSettings | null;
   onRename: (name: string) => Promise<void>;
   onMoveTrack: (index: number, direction: -1 | 1) => Promise<void>;
   onRemoveTrack: (trackId: number) => Promise<void>;
   onAddTrack: (ratingKey: string) => Promise<void>;
+  onContinueChain: (params: ContinueChainRequest) => void;
   onSyncToPlex: () => Promise<void>;
   onPullFromPlex: () => Promise<void>;
   onNewChain: () => void;
@@ -44,12 +60,16 @@ function describeStopReason(reason: PlaylistDetail['stopReason']): string | null
 
 export function PlaylistEditor({
   playlist,
+  building,
   syncingToPlex,
   pullingFromPlex,
+  filterOptions,
+  defaultControls,
   onRename,
   onMoveTrack,
   onRemoveTrack,
   onAddTrack,
+  onContinueChain,
   onSyncToPlex,
   onPullFromPlex,
   onNewChain,
@@ -63,10 +83,64 @@ export function PlaylistEditor({
   const [addResults, setAddResults] = useState<LibraryTrack[]>([]);
   const [addLoading, setAddLoading] = useState(false);
 
+  const maxAdditional = Math.max(0, 200 - playlist.tracks.length);
+  const [showContinuePanel, setShowContinuePanel] = useState(false);
+  const [additionalInput, setAdditionalInput] = useState('10');
+  const [additionalError, setAdditionalError] = useState<string | null>(null);
+  const [continueSeedKey, setContinueSeedKey] = useState('');
+  const [fallbackToEarlier, setFallbackToEarlier] = useState(true);
+  const [playlistContextTags, setPlaylistContextTags] = useState<{
+    genres: string[];
+    styles: string[];
+    moods: string[];
+  }>({ genres: [], styles: [], moods: [] });
+  const [continueControls, setContinueControls] = useState<ChainControlsValue>(() =>
+    createInitialChainControls({
+      artistCooldown: defaultControls?.defaultArtistCooldown,
+      discoveryBias: defaultControls?.defaultDiscoveryBias,
+      similarLimit: defaultControls?.defaultSimilarLimit,
+    }),
+  );
+  const additionalInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!defaultControls) return;
+    setContinueControls((prev) => ({
+      ...prev,
+      artistCooldown: defaultControls.defaultArtistCooldown,
+      discoveryBias: defaultControls.defaultDiscoveryBias,
+      similarLimit: defaultControls.defaultSimilarLimit,
+    }));
+  }, [
+    defaultControls?.defaultArtistCooldown,
+    defaultControls?.defaultDiscoveryBias,
+    defaultControls?.defaultSimilarLimit,
+  ]);
+
   useEffect(() => {
     setNameInput(playlist.name);
     setNameError(null);
-  }, [playlist.id, playlist.name]);
+    setShowContinuePanel(false);
+    setAdditionalError(null);
+    const lastTrack = playlist.tracks[playlist.tracks.length - 1];
+    setContinueSeedKey(lastTrack ? lastTrack.ratingKey : '');
+    const defaultAdd = Math.min(10, Math.max(1, 200 - playlist.tracks.length));
+    setAdditionalInput(String(defaultAdd));
+  }, [playlist.id, playlist.name, playlist.tracks.length]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchPlaylistContextTags(playlist.id)
+      .then((tags) => {
+        if (!cancelled) setPlaylistContextTags(tags);
+      })
+      .catch(() => {
+        if (!cancelled) setPlaylistContextTags({ genres: [], styles: [], moods: [] });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [playlist.id, playlist.tracks.length]);
 
   useEffect(() => {
     if (!showAddPanel) return;
@@ -101,8 +175,38 @@ export function PlaylistEditor({
     }
   };
 
+  const handleContinueSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = additionalInput.trim();
+    const parsed = Number(trimmed);
+    if (!trimmed || !Number.isInteger(parsed) || parsed < 1 || parsed > maxAdditional) {
+      setAdditionalError(
+        maxAdditional > 0
+          ? `Enter a whole number between 1 and ${maxAdditional}.`
+          : 'This playlist has reached the maximum of 200 tracks.',
+      );
+      additionalInputRef.current?.focus();
+      return;
+    }
+
+    setAdditionalError(null);
+    setShowContinuePanel(false);
+    onContinueChain({
+      additionalTracks: parsed,
+      seedRatingKey: continueSeedKey || undefined,
+      fallbackToEarlierTracks: fallbackToEarlier,
+      ...toChainControlOptions(continueControls),
+    });
+  };
+
   const stopNote = describeStopReason(playlist.stopReason);
   const existingKeys = new Set(playlist.tracks.map((t) => t.ratingKey));
+  const continuePresets = [5, 10, 20, 30].filter((n) => n <= maxAdditional);
+  const parsedAdditional = Number(additionalInput.trim());
+  const previewTotal =
+    Number.isInteger(parsedAdditional) && parsedAdditional >= 1
+      ? Math.min(200, playlist.tracks.length + parsedAdditional)
+      : playlist.tracks.length;
 
   return (
     <section className="panel">
@@ -184,7 +288,7 @@ export function PlaylistEditor({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={syncingToPlex || pullingFromPlex || playlist.tracks.length === 0}
+            disabled={building || syncingToPlex || pullingFromPlex || playlist.tracks.length === 0}
             onClick={() => void onSyncToPlex()}
           >
             <UploadCloudIcon size={16} />
@@ -201,7 +305,7 @@ export function PlaylistEditor({
             <button
               type="button"
               className="btn"
-              disabled={syncingToPlex || pullingFromPlex}
+              disabled={building || syncingToPlex || pullingFromPlex}
               onClick={() => void onPullFromPlex()}
               title="Pull latest tracks and title from Plex"
             >
@@ -213,20 +317,170 @@ export function PlaylistEditor({
           <button
             type="button"
             className="btn"
+            aria-expanded={showContinuePanel}
+            aria-controls="continue-chain-drawer"
+            disabled={
+              building ||
+              syncingToPlex ||
+              pullingFromPlex ||
+              playlist.tracks.length === 0 ||
+              maxAdditional === 0
+            }
+            onClick={() => {
+              setShowContinuePanel((prev) => !prev);
+              setShowAddPanel(false);
+            }}
+          >
+            <SparkChainIcon size={16} />
+            <span>Continue Chain</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn"
             aria-expanded={showAddPanel}
             aria-controls="add-track-drawer"
-            onClick={() => setShowAddPanel((prev) => !prev)}
+            disabled={building}
+            onClick={() => {
+              setShowAddPanel((prev) => !prev);
+              setShowContinuePanel(false);
+            }}
           >
             <PlusIcon size={16} />
             <span>Add Track</span>
           </button>
 
-          <button type="button" className="btn btn-ghost" onClick={onNewChain}>
+          <button type="button" className="btn btn-ghost" disabled={building} onClick={onNewChain}>
             <SparkChainIcon size={16} />
             <span>New Chain</span>
           </button>
         </div>
       </div>
+
+      {showContinuePanel && (
+        <div
+          id="continue-chain-drawer"
+          className="panel"
+          style={{ marginBottom: '1rem', backgroundColor: 'var(--bg-canvas)' }}
+        >
+          <form
+            className="form-stack"
+            aria-labelledby="continue-chain-heading"
+            onSubmit={handleContinueSubmit}
+            noValidate
+          >
+            <h2 id="continue-chain-heading" className="panel-heading" style={{ marginBottom: 0 }}>
+              Continue ListenBrainz Chain
+            </h2>
+
+            <div className="form-group">
+              <label htmlFor="continue-additional-tracks">Additional tracks to add</label>
+              <span id="continue-additional-hint" className="field-hint">
+                Currently {playlist.tracks.length} tracks. Target total: {previewTotal} (max 200).
+              </span>
+              <div className="row-actions" style={{ flexWrap: 'wrap', gap: '0.5rem' }}>
+                <input
+                  ref={additionalInputRef}
+                  id="continue-additional-tracks"
+                  name="additionalTracks"
+                  type="number"
+                  inputMode="numeric"
+                  required
+                  min={1}
+                  max={maxAdditional}
+                  value={additionalInput}
+                  aria-invalid={additionalError ? 'true' : undefined}
+                  aria-describedby={
+                    additionalError
+                      ? 'continue-additional-hint continue-additional-error'
+                      : 'continue-additional-hint'
+                  }
+                  onChange={(e) => {
+                    setAdditionalInput(e.target.value);
+                    if (additionalError) setAdditionalError(null);
+                  }}
+                  style={{ maxWidth: '120px' }}
+                />
+                {continuePresets.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    className={`btn btn-sm ${additionalInput === String(preset) ? 'btn-primary' : ''}`}
+                    onClick={() => {
+                      setAdditionalInput(String(preset));
+                      setAdditionalError(null);
+                    }}
+                  >
+                    +{preset}
+                  </button>
+                ))}
+              </div>
+              {additionalError && (
+                <p id="continue-additional-error" className="field-error" role="alert">
+                  <AlertIcon size={15} />
+                  <span>{additionalError}</span>
+                </p>
+              )}
+            </div>
+
+            <div className="form-group">
+              <label htmlFor="continue-seed-track">Seed track for next hop</label>
+              <select
+                id="continue-seed-track"
+                name="seedRatingKey"
+                value={continueSeedKey}
+                onChange={(e) => setContinueSeedKey(e.target.value)}
+              >
+                {[...playlist.tracks].reverse().map((track, revIdx) => {
+                  const origPos = playlist.tracks.length - revIdx;
+                  const isLast = revIdx === 0;
+                  return (
+                    <option key={track.id} value={track.ratingKey}>
+                      {isLast ? `Last track (#${origPos}): ` : `#${origPos}: `}
+                      {track.title} — {track.artist}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+
+            <div className="checkbox-row">
+              <input
+                id="continue-fallback-earlier"
+                name="fallbackToEarlierTracks"
+                type="checkbox"
+                checked={fallbackToEarlier}
+                onChange={(e) => setFallbackToEarlier(e.target.checked)}
+              />
+              <label htmlFor="continue-fallback-earlier">
+                Fall back to earlier tracks in this playlist if the seed hits a dead end
+              </label>
+            </div>
+
+            <ChainControlsPanel
+              value={continueControls}
+              onChange={setContinueControls}
+              filterOptions={filterOptions}
+              contextTags={playlistContextTags}
+              disabled={building}
+            />
+
+            <div className="row-actions">
+              <button type="submit" className="btn btn-primary btn-sm" disabled={building}>
+                <SparkChainIcon size={15} />
+                <span>Start Chaining</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setShowContinuePanel(false)}
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {showAddPanel && (
         <div
@@ -332,8 +586,8 @@ export function PlaylistEditor({
             <tbody>
               {playlist.tracks.map((track, idx) => {
                 const isSeed =
-                  playlist.seedRatingKey !== null &&
-                  idx === 0 &&
+                  (playlist.seedRatingKeys?.includes(track.ratingKey) ||
+                    (playlist.seedRatingKey !== null && idx === 0)) &&
                   track.sourceSeedRatingKey === null &&
                   track.matchScore === null;
                 return (
@@ -371,7 +625,7 @@ export function PlaylistEditor({
                         <button
                           type="button"
                           className="btn btn-ghost btn-icon"
-                          disabled={idx === 0}
+                          disabled={building || idx === 0}
                           aria-label={`Move ${track.title} up`}
                           onClick={() => void onMoveTrack(idx, -1)}
                         >
@@ -380,7 +634,7 @@ export function PlaylistEditor({
                         <button
                           type="button"
                           className="btn btn-ghost btn-icon"
-                          disabled={idx === playlist.tracks.length - 1}
+                          disabled={building || idx === playlist.tracks.length - 1}
                           aria-label={`Move ${track.title} down`}
                           onClick={() => void onMoveTrack(idx, 1)}
                         >
@@ -389,6 +643,7 @@ export function PlaylistEditor({
                         <button
                           type="button"
                           className="btn btn-ghost btn-icon"
+                          disabled={building}
                           aria-label={`Remove ${track.title} from playlist`}
                           onClick={() => void onRemoveTrack(track.id)}
                         >

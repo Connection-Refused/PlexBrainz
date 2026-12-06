@@ -70,6 +70,14 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     listenBrainzClient,
     {
       requestDelayMs: options.chainRequestDelayMs ?? 150,
+      getDefaultControls: () => {
+        const s = settingsRepo.getSettings();
+        return {
+          artistCooldown: s.defaultArtistCooldown,
+          discoveryBias: s.defaultDiscoveryBias,
+          similarLimit: s.defaultSimilarLimit,
+        };
+      },
       logger: logBuffer,
     },
   );

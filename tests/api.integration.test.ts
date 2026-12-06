@@ -242,6 +242,9 @@ describe('PlexBrainz HTTP API Integration', () => {
         plexUrl: 'http://plex.mock:32400/',
         plexToken: 'my-secret-token',
         syncIntervalMinutes: 120,
+        defaultArtistCooldown: 3,
+        defaultDiscoveryBias: 0.5,
+        defaultSimilarLimit: 80,
       }),
     });
     assert.equal(saveRes.status, 200);
@@ -251,6 +254,9 @@ describe('PlexBrainz HTTP API Integration', () => {
     assert.equal(savedData.settings.plexUrl, 'http://plex.mock:32400');
     assert.equal(savedData.settings.hasPlexToken, true);
     assert.equal(savedData.settings.syncIntervalMinutes, 120);
+    assert.equal(savedData.settings.defaultArtistCooldown, 3);
+    assert.equal(savedData.settings.defaultDiscoveryBias, 0.5);
+    assert.equal(savedData.settings.defaultSimilarLimit, 80);
     assert.equal('plexToken' in savedData.settings, false);
 
     // 3. Test Plex connection endpoint
@@ -287,11 +293,40 @@ describe('PlexBrainz HTTP API Integration', () => {
     assert.equal(artRes.status, 200);
     assert.equal(artRes.headers.get('content-type'), 'image/png');
 
-    // 6. Generate sequential playlist via JSON endpoint
+    // 5b. Library filter options endpoint returns available metadata
+    const filtersRes = await fetch(`${baseUrl}/api/library/filters`);
+    assert.equal(filtersRes.status, 200);
+    const filtersBody = (await filtersRes.json()) as {
+      filters: { genres: string[]; styles: string[]; moods: string[]; yearMin: number | null; yearMax: number | null };
+    };
+    assert.ok(Array.isArray(filtersBody.filters.genres));
+    assert.ok(Array.isArray(filtersBody.filters.styles));
+    assert.ok(Array.isArray(filtersBody.filters.moods));
+
+    // 5c. Invalid chaining controls are rejected with 400
+    const badChainRes = await fetch(`${baseUrl}/api/playlists/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        seedRatingKey: '10',
+        limit: 3,
+        artistCooldown: -1,
+      }),
+    });
+    assert.equal(badChainRes.status, 400);
+
+    // 6. Generate sequential playlist via JSON endpoint with explicit chaining controls
     const genRes = await fetch(`${baseUrl}/api/playlists/generate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ seedRatingKey: '10', limit: 3, name: 'Synthwave Night' }),
+      body: JSON.stringify({
+        seedRatingKey: '10',
+        limit: 3,
+        name: 'Synthwave Night',
+        artistCooldown: 0,
+        discoveryBias: 0,
+        similarLimit: 100,
+      }),
     });
     assert.equal(genRes.status, 201);
     const genBody = (await genRes.json()) as { playlist: PlaylistDetail; stopReason: string };
@@ -302,7 +337,17 @@ describe('PlexBrainz HTTP API Integration', () => {
     );
     const playlistId = genBody.playlist.id;
 
-    // 7. Also verify SSE streaming generation endpoint works cleanly
+    // 6b. Playlist context tags endpoint returns genres/styles/moods for tracks in the playlist
+    const tagsRes = await fetch(`${baseUrl}/api/playlists/${playlistId}/tags`);
+    assert.equal(tagsRes.status, 200);
+    const tagsBody = (await tagsRes.json()) as {
+      tags: { genres: string[]; styles: string[]; moods: string[] };
+    };
+    assert.ok(Array.isArray(tagsBody.tags.genres));
+    assert.ok(Array.isArray(tagsBody.tags.styles));
+    assert.ok(Array.isArray(tagsBody.tags.moods));
+
+    // 7. Also verify SSE streaming generation endpoint works cleanly (and multi-seed blend via API)
     const sseRes = await fetch(`${baseUrl}/api/playlists/generate?stream=1`, {
       method: 'POST',
       headers: {
@@ -315,6 +360,35 @@ describe('PlexBrainz HTTP API Integration', () => {
     const sseText = await sseRes.text();
     assert.ok(sseText.includes('event: progress'));
     assert.ok(sseText.includes('event: done'));
+
+    const multiSeedRes = await fetch(`${baseUrl}/api/playlists/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        seedRatingKeys: ['10', '20'],
+        seedMode: 'blend',
+        limit: 3,
+        artistCooldown: 0,
+      }),
+    });
+    assert.equal(multiSeedRes.status, 201);
+    const multiBody = (await multiSeedRes.json()) as { playlist: PlaylistDetail };
+    assert.deepEqual(multiBody.playlist.seedRatingKeys, ['10', '20']);
+    assert.equal(multiBody.playlist.seedMode, 'blend');
+    assert.deepEqual(
+      multiBody.playlist.tracks.map((t) => t.ratingKey),
+      ['10', '20', '30'],
+    );
+
+    const invalidLimitRes = await fetch(`${baseUrl}/api/playlists/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        seedRatingKeys: ['10', '20', '30'],
+        limit: 2,
+      }),
+    });
+    assert.equal(invalidLimitRes.status, 400);
 
     // 8. Edit local playlist: add manual track, reject duplicate (409), reorder, rename
     const addRes = await fetch(`${baseUrl}/api/playlists/${playlistId}/tracks`, {
@@ -439,6 +513,29 @@ describe('PlexBrainz HTTP API Integration', () => {
     assert.equal(pullOkRes.status, 200);
     const pulledBody = (await pullOkRes.json()) as { playlist: PlaylistDetail };
     assert.equal(pulledBody.playlist.tracks.length, 2);
+
+    // Continue chaining on the imported synced playlist -> adds track 30 and marks modified
+    const continueRes = await fetch(`${baseUrl}/api/playlists/${importedId}/continue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ additionalTracks: 1 }),
+    });
+    assert.equal(continueRes.status, 200);
+    const continueBody = (await continueRes.json()) as {
+      playlist: PlaylistDetail;
+      stopReason: string;
+    };
+    assert.equal(continueBody.stopReason, 'limit_reached');
+    assert.equal(continueBody.playlist.tracks.length, 3);
+    assert.equal(continueBody.playlist.status, 'modified');
+
+    // Validation error when neither additionalTracks nor targetLimit is provided
+    const badContinueRes = await fetch(`${baseUrl}/api/playlists/${importedId}/continue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(badContinueRes.status, 400);
 
     // 11. Delete imported playlist from both PlexBrainz and Plex
     const deleteBothRes = await fetch(`${baseUrl}/api/playlists/${importedId}?deleteFromPlex=1`, {

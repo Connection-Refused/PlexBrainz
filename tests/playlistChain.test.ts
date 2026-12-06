@@ -579,4 +579,461 @@ describe('Sequential ListenBrainz Chaining Algorithm', () => {
       database.close();
     }
   });
+
+  it('continues chaining from the last track while preserving deduplication and artist cooldown', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+
+      trackRepo.syncLibrarySnapshot([
+        makeTrack('1', 'Daft Punk', 'Digital Love', 'Discovery', 'mbid-1'),
+        makeTrack('2', 'Justice', 'D.A.N.C.E.', 'Cross', 'mbid-2'),
+        makeTrack('2b', 'Justice', 'Genesis', 'Cross', 'mbid-2b'),
+        makeTrack('3', 'Phoenix', 'Lisztomania', 'Wolfgang Amadeus Phoenix', 'mbid-3'),
+        makeTrack('4', 'MGMT', 'Kids', 'Oracular Spectacular', 'mbid-4'),
+      ]);
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString());
+        if (url.pathname === '/similar-recordings/json') {
+          const body = parseJsonBody<Array<{ recording_mbids?: string[] }>>(init);
+          const seedMbid = body[0]?.recording_mbids?.[0] ?? '';
+          if (seedMbid === 'mbid-1') {
+            return jsonResponse([
+              { recording_mbid: 'mbid-2', recording_name: 'D.A.N.C.E.', artist_credit_name: 'Justice', score: 500 },
+            ]);
+          }
+          if (seedMbid === 'mbid-2') {
+            return jsonResponse([
+              { recording_mbid: 'mbid-1', recording_name: 'Digital Love', artist_credit_name: 'Daft Punk', score: 500 },
+              { recording_mbid: 'mbid-2b', recording_name: 'Genesis', artist_credit_name: 'Justice', score: 480 },
+              { recording_mbid: 'mbid-3', recording_name: 'Lisztomania', artist_credit_name: 'Phoenix', score: 450 },
+            ]);
+          }
+          if (seedMbid === 'mbid-3') {
+            return jsonResponse([
+              { recording_mbid: 'mbid-4', recording_name: 'Kids', artist_credit_name: 'MGMT', score: 420 },
+            ]);
+          }
+        }
+        return jsonResponse([]);
+      };
+
+      const chainService = new PlaylistChainService(
+        trackRepo,
+        playlistRepo,
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        { requestDelayMs: 0, artistCooldown: 2 },
+      );
+
+      const initial = await chainService.generatePlaylist({ seedRatingKey: '1', limit: 2 });
+      assert.deepEqual(
+        initial.playlist.tracks.map((t) => t.ratingKey),
+        ['1', '2'],
+      );
+
+      const continued = await chainService.continuePlaylist({
+        playlistId: initial.playlist.id,
+        additionalTracks: 2,
+      });
+
+      assert.equal(continued.stopReason, 'limit_reached');
+      assert.equal(continued.playlist.targetLimit, 4);
+      assert.deepEqual(
+        continued.playlist.tracks.map((t) => t.ratingKey),
+        ['1', '2', '3', '4'],
+      );
+    } finally {
+      database.close();
+    }
+  });
+
+  it('falls back to earlier tracks on dead end when fallbackToEarlierTracks is enabled', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+
+      trackRepo.syncLibrarySnapshot([
+        { ...makeTrack('1', 'Daft Punk', 'Digital Love', 'Discovery', 'mbid-1'), year: null },
+        { ...makeTrack('2', 'Justice', 'D.A.N.C.E.', 'Cross', 'mbid-2'), year: null },
+        { ...makeTrack('3', 'Phoenix', 'Lisztomania', 'Wolfgang Amadeus Phoenix', 'mbid-3'), year: null },
+      ]);
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString());
+        if (url.pathname === '/similar-recordings/json') {
+          const body = parseJsonBody<Array<{ recording_mbids?: string[] }>>(init);
+          const seedMbid = body[0]?.recording_mbids?.[0] ?? '';
+          if (seedMbid === 'mbid-2') {
+            return jsonResponse([]);
+          }
+          if (seedMbid === 'mbid-1') {
+            return jsonResponse([
+              { recording_mbid: 'mbid-3', recording_name: 'Lisztomania', artist_credit_name: 'Phoenix', score: 450 },
+            ]);
+          }
+        }
+        return jsonResponse([]);
+      };
+
+      const chainService = new PlaylistChainService(
+        trackRepo,
+        playlistRepo,
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        { requestDelayMs: 0, artistCooldown: 1 },
+      );
+
+      const created = playlistRepo.createPlaylist({
+        name: 'Manual Draft',
+        seedRatingKey: '1',
+        targetLimit: 2,
+      });
+      playlistRepo.addLibraryTrack(created.id, trackRepo.getByRatingKey('1')!);
+      playlistRepo.addLibraryTrack(created.id, trackRepo.getByRatingKey('2')!);
+
+      const deadEndRes = await chainService.continuePlaylist({
+        playlistId: created.id,
+        targetLimit: 3,
+        fallbackToEarlierTracks: false,
+      });
+      assert.equal(deadEndRes.stopReason, 'dead_end');
+      assert.equal(deadEndRes.playlist.tracks.length, 2);
+
+      const fallbackRes = await chainService.continuePlaylist({
+        playlistId: created.id,
+        targetLimit: 3,
+        seedRatingKey: '2',
+        fallbackToEarlierTracks: true,
+      });
+      assert.equal(fallbackRes.stopReason, 'limit_reached');
+      assert.deepEqual(
+        fallbackRes.playlist.tracks.map((t) => t.ratingKey),
+        ['1', '2', '3'],
+      );
+    } finally {
+      database.close();
+    }
+  });
+
+  it('supports per-run artistCooldown including 0 to disable cooldown', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+      trackRepo.syncLibrarySnapshot([
+        makeTrack('1', 'Artist A', 'Song A1', 'Test Album', '00000000-0000-0000-0000-000000000001'),
+        makeTrack('2', 'Artist A', 'Song A2', 'Test Album', '00000000-0000-0000-0000-000000000002'),
+        makeTrack('3', 'Artist B', 'Song B1', 'Test Album', '00000000-0000-0000-0000-000000000003'),
+      ]);
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes('similar-recordings')) {
+          const body = parseJsonBody<Array<{ recording_mbids?: string[] }>>(init);
+          const mbid = body[0]?.recording_mbids?.[0];
+          if (mbid === '00000000-0000-0000-0000-000000000001') {
+            return jsonResponse([
+              { recording_mbid: '00000000-0000-0000-0000-000000000002', recording_name: 'Song A2', artist_credit_name: 'Artist A', score: 990 },
+              { recording_mbid: '00000000-0000-0000-0000-000000000003', recording_name: 'Song B1', artist_credit_name: 'Artist B', score: 850 },
+            ]);
+          }
+        }
+        return jsonResponse([]);
+      };
+
+      const chainService = new PlaylistChainService(
+        trackRepo,
+        playlistRepo,
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        { requestDelayMs: 0 },
+      );
+
+      // Default cooldown (2) skips Song A2 and picks Song B1
+      const withCooldown = await chainService.generatePlaylist({
+        seedRatingKey: '1',
+        limit: 2,
+      });
+      assert.deepEqual(withCooldown.playlist.tracks.map((t) => t.ratingKey), ['1', '3']);
+
+      // Per-run artistCooldown: 0 disables cooldown and picks top-ranked Song A2 immediately
+      const noCooldown = await chainService.generatePlaylist({
+        seedRatingKey: '1',
+        limit: 2,
+        artistCooldown: 0,
+      });
+      assert.deepEqual(noCooldown.playlist.tracks.map((t) => t.ratingKey), ['1', '2']);
+    } finally {
+      database.close();
+    }
+  });
+
+  it('filters candidates by genres, styles, moods, and year range', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+      trackRepo.syncLibrarySnapshot([
+        {
+          ...makeTrack('1', 'Seed Artist', 'Seed Track', 'Test Album', '10000000-0000-0000-0000-000000000001'),
+          genres: ['Electronic'],
+          styles: ['Synthwave'],
+          moods: ['Nocturnal'],
+          year: 2011,
+        },
+        {
+          ...makeTrack('2', 'Country Artist', 'Wrong Genre', 'Test Album', '10000000-0000-0000-0000-000000000002'),
+          genres: ['Country'],
+          styles: ['Acoustic'],
+          moods: ['Sunny'],
+          year: 2012,
+        },
+        {
+          ...makeTrack('3', 'Retro Artist', 'Too Old', 'Test Album', '10000000-0000-0000-0000-000000000003'),
+          genres: ['Electronic'],
+          styles: ['Synthpop'],
+          moods: ['Nocturnal'],
+          year: 1984,
+        },
+        {
+          ...makeTrack('4', 'Match Artist', 'Matching Track', 'Test Album', '10000000-0000-0000-0000-000000000004'),
+          genres: ['Electronic'],
+          styles: ['Synthwave'],
+          moods: ['Nocturnal'],
+          year: 2015,
+        },
+      ]);
+
+      const mockFetch: typeof fetch = async (input) => {
+        const url = String(input);
+        if (url.includes('similar-recordings')) {
+          return jsonResponse([
+            { recording_mbid: '10000000-0000-0000-0000-000000000002', recording_name: 'Wrong Genre', artist_credit_name: 'Country Artist', score: 990 },
+            { recording_mbid: '10000000-0000-0000-0000-000000000003', recording_name: 'Too Old', artist_credit_name: 'Retro Artist', score: 950 },
+            { recording_mbid: '10000000-0000-0000-0000-000000000004', recording_name: 'Matching Track', artist_credit_name: 'Match Artist', score: 880 },
+          ]);
+        }
+        return jsonResponse([]);
+      };
+
+      const chainService = new PlaylistChainService(
+        trackRepo,
+        playlistRepo,
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        { requestDelayMs: 0 },
+      );
+
+      const res = await chainService.generatePlaylist({
+        seedRatingKey: '1',
+        limit: 2,
+        filters: {
+          genres: ['electronic'],
+          moods: ['nocturnal'],
+          yearMin: 2010,
+          yearMax: 2020,
+        },
+      });
+
+      assert.equal(res.stopReason, 'limit_reached');
+      assert.equal(res.totalSkippedFiltered, 2);
+      assert.deepEqual(res.playlist.tracks.map((t) => t.ratingKey), ['1', '4']);
+    } finally {
+      database.close();
+    }
+  });
+
+  it('applies discoveryBias to sample deeper candidates and uses getDefaultControls', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+      trackRepo.syncLibrarySnapshot([
+        makeTrack('1', 'Artist 1', 'Seed', 'Test Album', '20000000-0000-0000-0000-000000000001'),
+        makeTrack('2', 'Artist 2', 'Top Match', 'Test Album', '20000000-0000-0000-0000-000000000002'),
+        makeTrack('3', 'Artist 3', 'Deep Cut', 'Test Album', '20000000-0000-0000-0000-000000000003'),
+      ]);
+
+      const mockFetch: typeof fetch = async (input) => {
+        const url = String(input);
+        if (url.includes('similar-recordings')) {
+          return jsonResponse([
+            { recording_mbid: '20000000-0000-0000-0000-000000000002', recording_name: 'Top Match', artist_credit_name: 'Artist 2', score: 900 },
+            { recording_mbid: '20000000-0000-0000-0000-000000000003', recording_name: 'Deep Cut', artist_credit_name: 'Artist 3', score: 850 },
+          ]);
+        }
+        return jsonResponse([]);
+      };
+
+      const chainService = new PlaylistChainService(
+        trackRepo,
+        playlistRepo,
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        {
+          requestDelayMs: 0,
+          getDefaultControls: () => ({ discoveryBias: 1, artistCooldown: 2, similarLimit: 100 }),
+          randomFn: () => 0.95,
+        },
+      );
+
+      const res = await chainService.generatePlaylist({
+        seedRatingKey: '1',
+        limit: 2,
+      });
+
+      assert.deepEqual(res.playlist.tracks.map((t) => t.ratingKey), ['1', '3']);
+    } finally {
+      database.close();
+    }
+  });
+
+  it('blends multiple seeds by interleaving hops with shared deduplication and dead-end resilience', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+      trackRepo.syncLibrarySnapshot([
+        makeTrack('1', 'Artist A1', 'Seed A', 'Album A', '30000000-0000-0000-0000-000000000001'),
+        makeTrack('2', 'Artist B1', 'Seed B', 'Album B', '30000000-0000-0000-0000-000000000002'),
+        makeTrack('3', 'Artist A2', 'Hop A1', 'Album A2', '30000000-0000-0000-0000-000000000003'),
+        makeTrack('4', 'Artist B2', 'Hop B1', 'Album B2', '30000000-0000-0000-0000-000000000004'),
+        makeTrack('5', 'Artist A3', 'Hop A2', 'Album A3', '30000000-0000-0000-0000-000000000005'),
+      ]);
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes('similar-recordings')) {
+          const body = parseJsonBody<Array<{ recording_mbids?: string[] }>>(init);
+          const seedMbid = body[0]?.recording_mbids?.[0] ?? '';
+          if (seedMbid === '30000000-0000-0000-0000-000000000001') {
+            return jsonResponse([
+              // Seed B is already in playlist, should be skipped via shared dedup
+              { recording_mbid: '30000000-0000-0000-0000-000000000002', recording_name: 'Seed B', artist_credit_name: 'Artist B1', score: 990 },
+              { recording_mbid: '30000000-0000-0000-0000-000000000003', recording_name: 'Hop A1', artist_credit_name: 'Artist A2', score: 900 },
+            ]);
+          }
+          if (seedMbid === '30000000-0000-0000-0000-000000000002') {
+            return jsonResponse([
+              // Hop A1 was just added by Seed A stream, should be skipped via shared dedup
+              { recording_mbid: '30000000-0000-0000-0000-000000000003', recording_name: 'Hop A1', artist_credit_name: 'Artist A2', score: 950 },
+              { recording_mbid: '30000000-0000-0000-0000-000000000004', recording_name: 'Hop B1', artist_credit_name: 'Artist B2', score: 850 },
+            ]);
+          }
+          if (seedMbid === '30000000-0000-0000-0000-000000000003') {
+            return jsonResponse([
+              { recording_mbid: '30000000-0000-0000-0000-000000000005', recording_name: 'Hop A2', artist_credit_name: 'Artist A3', score: 880 },
+            ]);
+          }
+        }
+        // Hop B1 has no similar tracks -> Seed B stream hits dead end, Seed A stream should continue
+        return jsonResponse([]);
+      };
+
+      const chainService = new PlaylistChainService(
+        trackRepo,
+        playlistRepo,
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        { requestDelayMs: 0, artistCooldown: 2, discoveryBias: 0 },
+      );
+
+      const res = await chainService.generatePlaylist({
+        seedRatingKeys: ['1', '2'],
+        seedMode: 'blend',
+        limit: 5,
+      });
+
+      assert.equal(res.stopReason, 'limit_reached');
+      assert.equal(res.playlist.seedRatingKey, '1');
+      assert.deepEqual(res.playlist.seedRatingKeys, ['1', '2']);
+      assert.equal(res.playlist.seedMode, 'blend');
+      assert.deepEqual(
+        res.playlist.tracks.map((t) => t.ratingKey),
+        ['1', '2', '3', '4', '5'],
+      );
+      assert.equal(res.playlist.tracks[2]?.sourceSeedRatingKey, '1');
+      assert.equal(res.playlist.tracks[3]?.sourceSeedRatingKey, '2');
+      assert.equal(res.playlist.tracks[4]?.sourceSeedRatingKey, '3');
+    } finally {
+      database.close();
+    }
+  });
+
+  it('bridges from Seed A toward Seed B neighborhood and lands on Seed B', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+      trackRepo.syncLibrarySnapshot([
+        {
+          ...makeTrack('1', 'Artist A', 'Start Track', 'Album A', '40000000-0000-0000-0000-000000000001'),
+          genres: ['Electronic'],
+          year: 2010,
+        },
+        {
+          ...makeTrack('2', 'Artist X', 'Unrelated Detour', 'Album X', '40000000-0000-0000-0000-000000000002'),
+          genres: ['Country'],
+          year: 1990,
+        },
+        {
+          ...makeTrack('3', 'Artist Bridge', 'Bridge Track', 'Album Br', '40000000-0000-0000-0000-000000000003'),
+          genres: ['Synthwave'],
+          moods: ['Nocturnal'],
+          year: 2018,
+        },
+        {
+          ...makeTrack('4', 'Artist B', 'Destination Track', 'Album B', '40000000-0000-0000-0000-000000000004'),
+          genres: ['Synthwave'],
+          moods: ['Nocturnal'],
+          year: 2019,
+        },
+      ]);
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes('similar-recordings')) {
+          const body = parseJsonBody<Array<{ recording_mbids?: string[] }>>(init);
+          const seedMbid = body[0]?.recording_mbids?.[0] ?? '';
+          if (seedMbid === '40000000-0000-0000-0000-000000000001') {
+            // Unrelated Detour has higher raw score, but Bridge Track overlaps Seed B's neighborhood
+            return jsonResponse([
+              { recording_mbid: '40000000-0000-0000-0000-000000000002', recording_name: 'Unrelated Detour', artist_credit_name: 'Artist X', score: 900 },
+              { recording_mbid: '40000000-0000-0000-0000-000000000003', recording_name: 'Bridge Track', artist_credit_name: 'Artist Bridge', score: 800 },
+            ]);
+          }
+          if (seedMbid === '40000000-0000-0000-0000-000000000004') {
+            // Seed B's similar recordings include Bridge Track
+            return jsonResponse([
+              { recording_mbid: '40000000-0000-0000-0000-000000000003', recording_name: 'Bridge Track', artist_credit_name: 'Artist Bridge', score: 950 },
+            ]);
+          }
+        }
+        return jsonResponse([]);
+      };
+
+      const chainService = new PlaylistChainService(
+        trackRepo,
+        playlistRepo,
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        { requestDelayMs: 0, artistCooldown: 0, discoveryBias: 0 },
+      );
+
+      const res = await chainService.generatePlaylist({
+        seedRatingKeys: ['1', '4'],
+        seedMode: 'bridge',
+        limit: 3,
+      });
+
+      assert.equal(res.stopReason, 'limit_reached');
+      assert.equal(res.playlist.seedMode, 'bridge');
+      assert.deepEqual(res.playlist.seedRatingKeys, ['1', '4']);
+      assert.deepEqual(
+        res.playlist.tracks.map((t) => t.ratingKey),
+        ['1', '3', '4'],
+      );
+      assert.equal(res.playlist.tracks[1]?.sourceSeedRatingKey, '1');
+      assert.equal(res.playlist.tracks[2]?.sourceSeedRatingKey, null);
+    } finally {
+      database.close();
+    }
+  });
 });

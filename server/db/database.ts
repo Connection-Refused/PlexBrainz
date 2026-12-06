@@ -90,6 +90,8 @@ CREATE TABLE IF NOT EXISTS playlists (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
   seed_rating_key TEXT,
+  seed_rating_keys TEXT NOT NULL DEFAULT '[]',
+  seed_mode TEXT,
   target_limit INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'draft',
   stop_reason TEXT,
@@ -159,6 +161,15 @@ export class AppDatabase {
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_mbid ON tracks(mbid);');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_artist_mbid ON tracks(artist_mbid);');
+
+    const playlistCols = this.db.prepare('PRAGMA table_info(playlists)').all() as Array<{ name: string }>;
+    const existingPlaylistCols = new Set(playlistCols.map((col) => col.name));
+    if (!existingPlaylistCols.has('seed_rating_keys')) {
+      this.db.exec("ALTER TABLE playlists ADD COLUMN seed_rating_keys TEXT NOT NULL DEFAULT '[]';");
+    }
+    if (!existingPlaylistCols.has('seed_mode')) {
+      this.db.exec('ALTER TABLE playlists ADD COLUMN seed_mode TEXT;');
+    }
   }
 
   transaction<T>(fn: () => T): T {

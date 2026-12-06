@@ -49,6 +49,36 @@ export function createSettingsRouter(deps: {
       }
     }
 
+    if (body.defaultArtistCooldown !== undefined) {
+      const n = Number(body.defaultArtistCooldown);
+      if (!Number.isInteger(n) || n < 0 || n > 20) {
+        res.status(400).json({
+          error: 'defaultArtistCooldown must be an integer between 0 and 20.',
+        });
+        return;
+      }
+    }
+
+    if (body.defaultDiscoveryBias !== undefined) {
+      const n = Number(body.defaultDiscoveryBias);
+      if (!Number.isFinite(n) || n < 0 || n > 1) {
+        res.status(400).json({
+          error: 'defaultDiscoveryBias must be a number between 0 and 1.',
+        });
+        return;
+      }
+    }
+
+    if (body.defaultSimilarLimit !== undefined) {
+      const n = Number(body.defaultSimilarLimit);
+      if (!Number.isInteger(n) || n < 20 || n > 200) {
+        res.status(400).json({
+          error: 'defaultSimilarLimit must be an integer between 20 and 200.',
+        });
+        return;
+      }
+    }
+
     const updated = deps.settingsRepo.updateSettings({
       plexUrl: body.plexUrl,
       plexToken: typeof body.plexToken === 'string' ? body.plexToken : undefined,
@@ -56,6 +86,16 @@ export function createSettingsRouter(deps: {
       plexSectionIds: body.plexSectionIds?.map((s) => String(s).trim()).filter(Boolean),
       syncIntervalMinutes:
         body.syncIntervalMinutes !== undefined ? Math.floor(Number(body.syncIntervalMinutes)) : undefined,
+      defaultArtistCooldown:
+        body.defaultArtistCooldown !== undefined
+          ? Math.floor(Number(body.defaultArtistCooldown))
+          : undefined,
+      defaultDiscoveryBias:
+        body.defaultDiscoveryBias !== undefined ? Number(body.defaultDiscoveryBias) : undefined,
+      defaultSimilarLimit:
+        body.defaultSimilarLimit !== undefined
+          ? Math.floor(Number(body.defaultSimilarLimit))
+          : undefined,
     });
 
     deps.librarySync.configureScheduler();

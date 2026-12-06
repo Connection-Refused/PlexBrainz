@@ -29,6 +29,8 @@ export type PlaylistStatus = 'building' | 'draft' | 'synced' | 'modified';
 
 export type ChainStopReason = 'limit_reached' | 'dead_end' | 'cancelled' | 'error';
 
+export type SeedChainMode = 'single' | 'blend' | 'bridge';
+
 export interface PlaylistTrack {
   id: number;
   playlistId: number;
@@ -48,6 +50,8 @@ export interface PlaylistSummary {
   id: number;
   name: string;
   seedRatingKey: string | null;
+  seedRatingKeys?: string[];
+  seedMode?: SeedChainMode | null;
   targetLimit: number;
   status: PlaylistStatus;
   stopReason: ChainStopReason | null;
@@ -63,12 +67,42 @@ export interface PlaylistDetail extends PlaylistSummary {
   tracks: PlaylistTrack[];
 }
 
+export interface ChainFilters {
+  genres?: string[];
+  styles?: string[];
+  moods?: string[];
+  yearMin?: number | null;
+  yearMax?: number | null;
+}
+
+export interface ChainControlOptions {
+  /** Number of hops before an artist can repeat (0 disables cooldown) */
+  artistCooldown?: number;
+  /** Variety tuning from 0 (strict top match) to 1 (adventurous deep cuts) */
+  discoveryBias?: number;
+  /** Number of similar candidates requested from ListenBrainz per hop (20-200) */
+  similarLimit?: number;
+  /** Optional metadata filters applied to candidate tracks */
+  filters?: ChainFilters;
+}
+
+export interface LibraryFilterOptions {
+  genres: string[];
+  styles: string[];
+  moods: string[];
+  yearMin: number | null;
+  yearMax: number | null;
+}
+
 export interface AppSettings {
   plexUrl: string;
   plexToken: string;
   plexMachineId: string;
   plexSectionIds: string[];
   syncIntervalMinutes: number;
+  defaultArtistCooldown: number;
+  defaultDiscoveryBias: number;
+  defaultSimilarLimit: number;
 }
 
 export interface PublicSettings {
@@ -77,6 +111,9 @@ export interface PublicSettings {
   plexMachineId: string;
   plexSectionIds: string[];
   syncIntervalMinutes: number;
+  defaultArtistCooldown: number;
+  defaultDiscoveryBias: number;
+  defaultSimilarLimit: number;
 }
 
 export interface UpdateSettingsPayload {
@@ -85,6 +122,9 @@ export interface UpdateSettingsPayload {
   clearPlexToken?: boolean;
   plexSectionIds?: string[];
   syncIntervalMinutes?: number;
+  defaultArtistCooldown?: number;
+  defaultDiscoveryBias?: number;
+  defaultSimilarLimit?: number;
 }
 
 export interface SyncRunRecord {
@@ -122,14 +162,24 @@ export interface ChainStepEvent {
   candidatesChecked?: number;
   skippedMissing?: number;
   skippedDuplicate?: number;
+  skippedFiltered?: number;
   stopReason?: ChainStopReason;
   message: string;
 }
 
-export interface GeneratePlaylistRequest {
-  seedRatingKey: string;
+export interface GeneratePlaylistRequest extends ChainControlOptions {
+  seedRatingKey?: string;
+  seedRatingKeys?: string[];
+  seedMode?: 'blend' | 'bridge';
   limit: number;
   name?: string;
+}
+
+export interface ContinueChainRequest extends ChainControlOptions {
+  additionalTracks?: number;
+  targetLimit?: number;
+  seedRatingKey?: string;
+  fallbackToEarlierTracks?: boolean;
 }
 
 export interface PlexTestResult {
@@ -143,6 +193,7 @@ export interface PlexTestResult {
 
 export interface AppVersionInfo {
   currentVersion: string;
+  branch: string;
   latestVersion: string | null;
   updateAvailable: boolean;
   releaseUrl: string | null;

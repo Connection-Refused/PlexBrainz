@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AppVersionInfo,
   ChainStepEvent,
+  ContinueChainRequest,
+  GeneratePlaylistRequest,
+  LibraryFilterOptions,
   LibraryStatus,
   PlaylistDetail,
   PlaylistSummary,
@@ -11,8 +14,10 @@ import type {
 import {
   ApiError,
   addTrackToPlaylistApi,
+  continuePlaylistStream,
   deletePlaylistApi,
   fetchAppVersion,
+  fetchLibraryFilterOptions,
   fetchLibraryStatus,
   fetchPlaylistDetail,
   fetchPlaylists,
@@ -48,6 +53,7 @@ interface FeedbackBanner {
 export function App() {
   const [settings, setSettings] = useState<PublicSettings | null>(null);
   const [libraryStatus, setLibraryStatus] = useState<LibraryStatus | null>(null);
+  const [filterOptions, setFilterOptions] = useState<LibraryFilterOptions | null>(null);
   const [versionInfo, setVersionInfo] = useState<AppVersionInfo | null>(null);
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
   const [activePlaylist, setActivePlaylist] = useState<PlaylistDetail | null>(null);
@@ -91,17 +97,22 @@ export function App() {
 
   const refreshInitialData = useCallback(async () => {
     try {
-      const [loadedSettings, loadedStatus, loadedPlaylists, loadedVersion] = await Promise.all([
-        fetchSettings(),
-        fetchLibraryStatus(),
-        fetchPlaylists(),
-        fetchAppVersion().catch(() => null),
-      ]);
+      const [loadedSettings, loadedStatus, loadedPlaylists, loadedVersion, loadedFilters] =
+        await Promise.all([
+          fetchSettings(),
+          fetchLibraryStatus(),
+          fetchPlaylists(),
+          fetchAppVersion().catch(() => null),
+          fetchLibraryFilterOptions().catch(() => null),
+        ]);
       setSettings(loadedSettings);
       setLibraryStatus(loadedStatus);
       setPlaylists(loadedPlaylists);
       if (loadedVersion) {
         setVersionInfo(loadedVersion);
+      }
+      if (loadedFilters) {
+        setFilterOptions(loadedFilters);
       }
     } catch (err) {
       announceError(err instanceof Error ? err.message : 'Failed to load PlexBrainz state.');
@@ -136,6 +147,10 @@ export function App() {
     try {
       const res = await syncLibraryNow();
       setLibraryStatus(res.status);
+      const refreshedFilters = await fetchLibraryFilterOptions().catch(() => null);
+      if (refreshedFilters) {
+        setFilterOptions(refreshedFilters);
+      }
       announceSuccess(
         `Plex library synced: ${res.run.tracksSynced.toLocaleString()} tracks cached` +
           (res.run.tracksRemoved > 0 ? ` (${res.run.tracksRemoved} stale removed).` : '.'),
@@ -182,11 +197,7 @@ export function App() {
     }
   };
 
-  const handleGeneratePlaylist = async (params: {
-    seedRatingKey: string;
-    limit: number;
-    name?: string;
-  }) => {
+  const handleGeneratePlaylist = async (params: GeneratePlaylistRequest) => {
     buildAbortRef.current?.abort();
     const controller = new AbortController();
     buildAbortRef.current = controller;
@@ -246,6 +257,69 @@ export function App() {
 
   const handleCancelBuild = () => {
     buildAbortRef.current?.abort();
+  };
+
+  const handleContinueChain = async (params: ContinueChainRequest) => {
+    if (!activePlaylist) return;
+    const playlistId = activePlaylist.id;
+    const initialCount = activePlaylist.tracks.length;
+    const expectedTarget =
+      params.targetLimit ?? initialCount + (params.additionalTracks ?? 10);
+
+    buildAbortRef.current?.abort();
+    const controller = new AbortController();
+    buildAbortRef.current = controller;
+
+    setBuilding(true);
+    setBuildTarget(expectedTarget);
+    setBuildCurrent(initialCount);
+    setBuildEvents([]);
+    setBanner(null);
+
+    try {
+      const result = await continuePlaylistStream(
+        playlistId,
+        params,
+        (event) => {
+          setBuildCurrent(event.currentCount);
+          setBuildEvents((prev) => [...prev, event]);
+        },
+        controller.signal,
+      );
+
+      await refreshSidebarLists(result.playlist);
+
+      if (result.stopReason === 'dead_end') {
+        announceSuccess(
+          `Continued "${result.playlist.name}" to ${result.playlist.tracks.length} tracks (reached end of local ListenBrainz matches).`,
+        );
+      } else if (result.stopReason === 'cancelled') {
+        announceSuccess(
+          `Stopped early and saved "${result.playlist.name}" with ${result.playlist.tracks.length} tracks locally.`,
+        );
+      } else {
+        announceSuccess(
+          `Continued "${result.playlist.name}" to ${result.playlist.tracks.length} tracks!`,
+        );
+      }
+    } catch (err) {
+      if (controller.signal.aborted) {
+        const refreshedDetail = await fetchPlaylistDetail(playlistId).catch(() => null);
+        if (refreshedDetail) setActivePlaylist(refreshedDetail);
+        const refreshed = await fetchPlaylists().catch(() => null);
+        if (refreshed) setPlaylists(refreshed);
+        announceSuccess('Chaining stopped. Partial playlist saved locally.');
+      } else {
+        announceError(err instanceof Error ? err.message : 'Failed to continue playlist chain.');
+        const refreshedDetail = await fetchPlaylistDetail(playlistId).catch(() => null);
+        if (refreshedDetail) setActivePlaylist(refreshedDetail);
+        const refreshed = await fetchPlaylists().catch(() => null);
+        if (refreshed) setPlaylists(refreshed);
+      }
+    } finally {
+      setBuilding(false);
+      buildAbortRef.current = null;
+    }
   };
 
   const refreshSidebarLists = async (updated: PlaylistDetail) => {
@@ -461,12 +535,16 @@ export function App() {
           {activePlaylist ? (
             <PlaylistEditor
               playlist={activePlaylist}
+              building={building}
               syncingToPlex={syncingPlaylist}
               pullingFromPlex={pullingPlaylist}
+              filterOptions={filterOptions}
+              defaultControls={settings}
               onRename={handleRenamePlaylist}
               onMoveTrack={handleMoveTrack}
               onRemoveTrack={handleRemoveTrack}
               onAddTrack={handleAddTrack}
+              onContinueChain={(params) => void handleContinueChain(params)}
               onSyncToPlex={handleSyncPlaylistToPlex}
               onPullFromPlex={handlePullPlexPlaylist}
               onNewChain={() => {
@@ -478,6 +556,8 @@ export function App() {
             <SeedSearch
               libraryTrackCount={libraryStatus?.totalTracks ?? 0}
               building={building}
+              filterOptions={filterOptions}
+              defaultControls={settings}
               onGenerate={(params) => void handleGeneratePlaylist(params)}
               onOpenSettings={() => setSettingsOpen(true)}
               onSyncNow={() => void handleSyncLibrary()}
@@ -492,6 +572,13 @@ export function App() {
           {versionInfo ? (
             <>
               <span>v{versionInfo.currentVersion}</span>
+              <span
+                className={`footer-branch ${
+                  versionInfo.branch === 'develop' ? 'footer-branch-develop' : 'footer-branch-main'
+                }`}
+              >
+                {versionInfo.branch}
+              </span>
               <span aria-hidden="true">·</span>
               {versionInfo.updateAvailable && versionInfo.latestVersion ? (
                 versionInfo.releaseUrl ? (

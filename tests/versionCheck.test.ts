@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { compareSemver, VersionCheckService } from '../server/services/versionCheck.js';
+import { compareSemver, readAppBranch, VersionCheckService } from '../server/services/versionCheck.js';
 
 describe('VersionCheckService', () => {
   it('compares semver versions accurately', () => {
@@ -78,5 +78,36 @@ describe('VersionCheckService', () => {
     assert.equal(info.latestVersion, null);
     assert.equal(info.updateAvailable, false);
     assert.ok(info.error?.includes('Network unreachable'));
+    assert.ok(info.branch);
+  });
+
+  it('includes configured or detected branch in version info', async () => {
+    assert.equal(readAppBranch('develop'), 'develop');
+    assert.equal(readAppBranch('  main  '), 'main');
+
+    const mockFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: 'v1.2.0',
+          html_url: 'https://github.com/Connection-Refused/PlexBrainz/releases/tag/v1.2.0',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+
+    const devService = new VersionCheckService({
+      fetchFn: mockFetch,
+      currentVersion: '1.2.0',
+      branch: 'develop',
+    });
+    const devInfo = await devService.getVersionInfo();
+    assert.equal(devInfo.branch, 'develop');
+
+    const mainService = new VersionCheckService({
+      fetchFn: mockFetch,
+      currentVersion: '1.2.0',
+      branch: 'main',
+    });
+    const mainInfo = await mainService.getVersionInfo();
+    assert.equal(mainInfo.branch, 'main');
   });
 });

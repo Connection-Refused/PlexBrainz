@@ -13,7 +13,28 @@ const SETTING_KEYS = {
   plexMachineId: 'plex_machine_id',
   plexSectionIds: 'plex_section_ids',
   syncIntervalMinutes: 'sync_interval_minutes',
+  defaultArtistCooldown: 'default_artist_cooldown',
+  defaultDiscoveryBias: 'default_discovery_bias',
+  defaultSimilarLimit: 'default_similar_limit',
 } as const;
+
+export const DEFAULT_ARTIST_COOLDOWN = 2;
+export const DEFAULT_DISCOVERY_BIAS = 0;
+export const DEFAULT_SIMILAR_LIMIT = 100;
+
+function parseBoundedInt(raw: string | null, min: number, max: number, fallback: number): number {
+  if (raw === null || raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(parsed)));
+}
+
+function parseBoundedFloat(raw: string | null, min: number, max: number, fallback: number): number {
+  if (raw === null || raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
 
 export class SettingsRepo {
   constructor(
@@ -44,6 +65,9 @@ export class SettingsRepo {
     const plexMachineIdRaw = this.getRaw(SETTING_KEYS.plexMachineId);
     const plexSectionIdsRaw = this.getRaw(SETTING_KEYS.plexSectionIds);
     const syncIntervalRaw = this.getRaw(SETTING_KEYS.syncIntervalMinutes);
+    const artistCooldownRaw = this.getRaw(SETTING_KEYS.defaultArtistCooldown);
+    const discoveryBiasRaw = this.getRaw(SETTING_KEYS.defaultDiscoveryBias);
+    const similarLimitRaw = this.getRaw(SETTING_KEYS.defaultSimilarLimit);
 
     let plexSectionIds = this.envDefaults.plexSectionIds;
     if (plexSectionIdsRaw !== null) {
@@ -66,6 +90,9 @@ export class SettingsRepo {
         syncIntervalRaw !== null
           ? parseSyncInterval(syncIntervalRaw, this.envDefaults.syncIntervalMinutes)
           : this.envDefaults.syncIntervalMinutes,
+      defaultArtistCooldown: parseBoundedInt(artistCooldownRaw, 0, 20, DEFAULT_ARTIST_COOLDOWN),
+      defaultDiscoveryBias: parseBoundedFloat(discoveryBiasRaw, 0, 1, DEFAULT_DISCOVERY_BIAS),
+      defaultSimilarLimit: parseBoundedInt(similarLimitRaw, 20, 200, DEFAULT_SIMILAR_LIMIT),
     };
   }
 
@@ -99,6 +126,27 @@ export class SettingsRepo {
         const interval = Math.max(0, Math.floor(Number(patch.syncIntervalMinutes)));
         if (Number.isFinite(interval)) {
           this.setRaw(SETTING_KEYS.syncIntervalMinutes, String(interval), now);
+        }
+      }
+
+      if (patch.defaultArtistCooldown !== undefined) {
+        const cooldown = Math.min(20, Math.max(0, Math.floor(Number(patch.defaultArtistCooldown))));
+        if (Number.isFinite(cooldown)) {
+          this.setRaw(SETTING_KEYS.defaultArtistCooldown, String(cooldown), now);
+        }
+      }
+
+      if (patch.defaultDiscoveryBias !== undefined) {
+        const bias = Math.min(1, Math.max(0, Number(patch.defaultDiscoveryBias)));
+        if (Number.isFinite(bias)) {
+          this.setRaw(SETTING_KEYS.defaultDiscoveryBias, String(bias), now);
+        }
+      }
+
+      if (patch.defaultSimilarLimit !== undefined) {
+        const similarLimit = Math.min(200, Math.max(20, Math.floor(Number(patch.defaultSimilarLimit))));
+        if (Number.isFinite(similarLimit)) {
+          this.setRaw(SETTING_KEYS.defaultSimilarLimit, String(similarLimit), now);
         }
       }
     });

@@ -4,7 +4,7 @@ import {
   normalizeLooseArtist,
   normalizeLooseTitle,
 } from '../services/normalize.js';
-import type { LibraryTrack, SyncRunRecord } from '../../shared/types.js';
+import type { LibraryFilterOptions, LibraryTrack, SyncRunRecord } from '../../shared/types.js';
 
 export interface UpsertTrackInput {
   ratingKey: string;
@@ -585,6 +585,83 @@ export class TrackRepo {
     return {
       tracks: rows.map(mapTrackRow),
       total: Number(countRow?.total) || 0,
+    };
+  }
+
+  getFilterOptions(): LibraryFilterOptions {
+    const collectTags = (column: 'genres' | 'styles' | 'moods'): string[] => {
+      const rows = this.database.db
+        .prepare(`SELECT DISTINCT ${column} AS raw FROM tracks WHERE ${column} != '[]' AND ${column} IS NOT NULL`)
+        .all() as Array<{ raw: string }>;
+      const map = new Map<string, string>();
+      for (const row of rows) {
+        for (const tag of parseTagArray(row.raw)) {
+          const key = tag.toLowerCase();
+          if (!map.has(key)) {
+            map.set(key, tag);
+          }
+        }
+      }
+      return Array.from(map.values()).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+    };
+
+    const yearRow = this.database.db
+      .prepare('SELECT MIN(year) AS year_min, MAX(year) AS year_max FROM tracks WHERE year IS NOT NULL')
+      .get() as { year_min: number | null; year_max: number | null } | undefined;
+
+    return {
+      genres: collectTags('genres'),
+      styles: collectTags('styles'),
+      moods: collectTags('moods'),
+      yearMin: yearRow?.year_min !== null && yearRow?.year_min !== undefined ? Number(yearRow.year_min) : null,
+      yearMax: yearRow?.year_max !== null && yearRow?.year_max !== undefined ? Number(yearRow.year_max) : null,
+    };
+  }
+
+  getTagsForRatingKeys(ratingKeys: string[]): {
+    genres: string[];
+    styles: string[];
+    moods: string[];
+  } {
+    const uniqueKeys = Array.from(new Set(ratingKeys.map((k) => k.trim()).filter(Boolean)));
+    if (uniqueKeys.length === 0) {
+      return { genres: [], styles: [], moods: [] };
+    }
+
+    const genreMap = new Map<string, string>();
+    const styleMap = new Map<string, string>();
+    const moodMap = new Map<string, string>();
+
+    const addTags = (target: Map<string, string>, raw: string | null | undefined) => {
+      for (const tag of parseTagArray(raw)) {
+        const key = tag.toLowerCase();
+        if (!target.has(key)) {
+          target.set(key, tag);
+        }
+      }
+    };
+
+    const chunkSize = 500;
+    for (let i = 0; i < uniqueKeys.length; i += chunkSize) {
+      const chunk = uniqueKeys.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.database.db
+        .prepare(`SELECT genres, styles, moods FROM tracks WHERE rating_key IN (${placeholders})`)
+        .all(...chunk) as Array<{ genres: string; styles: string; moods: string }>;
+      for (const row of rows) {
+        addTags(genreMap, row.genres);
+        addTags(styleMap, row.styles);
+        addTags(moodMap, row.moods);
+      }
+    }
+
+    const sortTags = (map: Map<string, string>) =>
+      Array.from(map.values()).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+
+    return {
+      genres: sortTags(genreMap),
+      styles: sortTags(styleMap),
+      moods: sortTags(moodMap),
     };
   }
 
