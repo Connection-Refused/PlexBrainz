@@ -62,10 +62,17 @@ export function formatDiscoveryBiasLabel(bias: number): string {
   return `${pct}% — Adventurous (deep cuts & artist variety)`;
 }
 
+export interface ChainContextTags {
+  genres?: string[];
+  styles?: string[];
+  moods?: string[];
+}
+
 interface ChainControlsPanelProps {
   value: ChainControlsValue;
   onChange: (next: ChainControlsValue) => void;
   filterOptions: LibraryFilterOptions | null;
+  contextTags?: ChainContextTags;
   disabled?: boolean;
 }
 
@@ -73,6 +80,7 @@ export function ChainControlsPanel({
   value,
   onChange,
   filterOptions,
+  contextTags,
   disabled = false,
 }: ChainControlsPanelProps) {
   const baseId = useId();
@@ -109,23 +117,49 @@ export function ChainControlsPanel({
   const biasText = formatDiscoveryBiasLabel(value.discoveryBias);
   const normalizedTagQuery = tagFilterQuery.trim().toLowerCase();
 
-  const filterTagList = (tags: string[] | undefined, selected: string[]) => {
-    if (!tags || tags.length === 0) return [];
+  const filterTagList = (
+    tags: string[] | undefined,
+    selected: string[],
+    context: string[] | undefined,
+  ) => {
+    const dedupedAll: string[] = [];
+    const seen = new Set<string>();
+    const addUnique = (list: string[] | undefined) => {
+      if (!list) return;
+      for (const item of list) {
+        const key = item.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          dedupedAll.push(item);
+        }
+      }
+    };
+
+    // Prioritize selected tags and seed/playlist context tags so they are always visible
+    addUnique(selected);
+    addUnique(context);
+    addUnique(tags);
+
+    if (dedupedAll.length === 0) return [];
     const filtered = normalizedTagQuery
-      ? tags.filter((t) => t.toLowerCase().includes(normalizedTagQuery))
-      : tags;
-    // Keep selected tags visible even if search doesn't match, and cap display to 60 for snappy rendering
-    const merged = Array.from(new Set([...selected, ...filtered]));
-    return merged.slice(0, 60);
+      ? dedupedAll.filter(
+          (t) =>
+            selected.includes(t) || t.toLowerCase().includes(normalizedTagQuery),
+        )
+      : dedupedAll;
+    return filtered.slice(0, 60);
   };
 
-  const visibleGenres = filterTagList(filterOptions?.genres, value.genres);
-  const visibleStyles = filterTagList(filterOptions?.styles, value.styles);
-  const visibleMoods = filterTagList(filterOptions?.moods, value.moods);
+  const visibleGenres = filterTagList(filterOptions?.genres, value.genres, contextTags?.genres);
+  const visibleStyles = filterTagList(filterOptions?.styles, value.styles, contextTags?.styles);
+  const visibleMoods = filterTagList(filterOptions?.moods, value.moods, contextTags?.moods);
   const hasAnyTagOptions =
     (filterOptions?.genres.length ?? 0) > 0 ||
     (filterOptions?.styles.length ?? 0) > 0 ||
-    (filterOptions?.moods.length ?? 0) > 0;
+    (filterOptions?.moods.length ?? 0) > 0 ||
+    (contextTags?.genres?.length ?? 0) > 0 ||
+    (contextTags?.styles?.length ?? 0) > 0 ||
+    (contextTags?.moods?.length ?? 0) > 0;
 
   return (
     <details className="chain-controls-details">

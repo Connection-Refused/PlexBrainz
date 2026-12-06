@@ -6,7 +6,7 @@ import type {
   PlaylistDetail,
   PublicSettings,
 } from '../../../shared/types';
-import { formatDuration, searchLibraryTracks } from '../api';
+import { fetchPlaylistContextTags, formatDuration, searchLibraryTracks } from '../api';
 import {
   ChainControlsPanel,
   createInitialChainControls,
@@ -89,6 +89,11 @@ export function PlaylistEditor({
   const [additionalError, setAdditionalError] = useState<string | null>(null);
   const [continueSeedKey, setContinueSeedKey] = useState('');
   const [fallbackToEarlier, setFallbackToEarlier] = useState(true);
+  const [playlistContextTags, setPlaylistContextTags] = useState<{
+    genres: string[];
+    styles: string[];
+    moods: string[];
+  }>({ genres: [], styles: [], moods: [] });
   const [continueControls, setContinueControls] = useState<ChainControlsValue>(() =>
     createInitialChainControls({
       artistCooldown: defaultControls?.defaultArtistCooldown,
@@ -122,6 +127,20 @@ export function PlaylistEditor({
     const defaultAdd = Math.min(10, Math.max(1, 200 - playlist.tracks.length));
     setAdditionalInput(String(defaultAdd));
   }, [playlist.id, playlist.name, playlist.tracks.length]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchPlaylistContextTags(playlist.id)
+      .then((tags) => {
+        if (!cancelled) setPlaylistContextTags(tags);
+      })
+      .catch(() => {
+        if (!cancelled) setPlaylistContextTags({ genres: [], styles: [], moods: [] });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [playlist.id, playlist.tracks.length]);
 
   useEffect(() => {
     if (!showAddPanel) return;
@@ -442,6 +461,7 @@ export function PlaylistEditor({
               value={continueControls}
               onChange={setContinueControls}
               filterOptions={filterOptions}
+              contextTags={playlistContextTags}
               disabled={building}
             />
 

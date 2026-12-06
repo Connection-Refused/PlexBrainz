@@ -562,6 +562,11 @@ export function SeedSearch({
               value={chainControls}
               onChange={setChainControls}
               filterOptions={filterOptions}
+              contextTags={{
+                genres: selectedSeeds.flatMap((t) => t.genres),
+                styles: selectedSeeds.flatMap((t) => t.styles),
+                moods: selectedSeeds.flatMap((t) => t.moods),
+              }}
               disabled={building}
             />
 

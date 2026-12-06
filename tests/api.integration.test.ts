@@ -337,6 +337,16 @@ describe('PlexBrainz HTTP API Integration', () => {
     );
     const playlistId = genBody.playlist.id;
 
+    // 6b. Playlist context tags endpoint returns genres/styles/moods for tracks in the playlist
+    const tagsRes = await fetch(`${baseUrl}/api/playlists/${playlistId}/tags`);
+    assert.equal(tagsRes.status, 200);
+    const tagsBody = (await tagsRes.json()) as {
+      tags: { genres: string[]; styles: string[]; moods: string[] };
+    };
+    assert.ok(Array.isArray(tagsBody.tags.genres));
+    assert.ok(Array.isArray(tagsBody.tags.styles));
+    assert.ok(Array.isArray(tagsBody.tags.moods));
+
     // 7. Also verify SSE streaming generation endpoint works cleanly (and multi-seed blend via API)
     const sseRes = await fetch(`${baseUrl}/api/playlists/generate?stream=1`, {
       method: 'POST',

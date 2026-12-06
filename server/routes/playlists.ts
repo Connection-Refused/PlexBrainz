@@ -183,6 +183,21 @@ export function createPlaylistsRouter(deps: {
     res.json({ playlist });
   });
 
+  router.get('/:id/tags', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid playlist ID.' });
+      return;
+    }
+    const playlist = deps.playlistRepo.getPlaylist(id);
+    if (!playlist) {
+      res.status(404).json({ error: `Playlist #${id} not found.` });
+      return;
+    }
+    const ratingKeys = playlist.tracks.map((t) => t.ratingKey);
+    res.json({ tags: deps.trackRepo.getTagsForRatingKeys(ratingKeys) });
+  });
+
   router.post('/generate', async (req, res) => {
     const body = (req.body ?? {}) as Partial<GeneratePlaylistRequest>;
     const singleSeed = typeof body.seedRatingKey === 'string' ? body.seedRatingKey.trim() : '';

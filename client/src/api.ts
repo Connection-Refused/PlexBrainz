@@ -93,6 +93,18 @@ export async function fetchLibraryFilterOptions(): Promise<LibraryFilterOptions>
   return data.filters;
 }
 
+export async function fetchPlaylistContextTags(playlistId: number): Promise<{
+  genres: string[];
+  styles: string[];
+  moods: string[];
+}> {
+  const res = await fetch(`/api/playlists/${playlistId}/tags`);
+  const data = await parseJsonResponse<{
+    tags: { genres: string[]; styles: string[]; moods: string[] };
+  }>(res);
+  return data.tags;
+}
+
 export async function fetchAppVersion(): Promise<AppVersionInfo> {
   const res = await fetch('/api/version');
   return parseJsonResponse<AppVersionInfo>(res);

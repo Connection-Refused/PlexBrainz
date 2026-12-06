@@ -618,6 +618,53 @@ export class TrackRepo {
     };
   }
 
+  getTagsForRatingKeys(ratingKeys: string[]): {
+    genres: string[];
+    styles: string[];
+    moods: string[];
+  } {
+    const uniqueKeys = Array.from(new Set(ratingKeys.map((k) => k.trim()).filter(Boolean)));
+    if (uniqueKeys.length === 0) {
+      return { genres: [], styles: [], moods: [] };
+    }
+
+    const genreMap = new Map<string, string>();
+    const styleMap = new Map<string, string>();
+    const moodMap = new Map<string, string>();
+
+    const addTags = (target: Map<string, string>, raw: string | null | undefined) => {
+      for (const tag of parseTagArray(raw)) {
+        const key = tag.toLowerCase();
+        if (!target.has(key)) {
+          target.set(key, tag);
+        }
+      }
+    };
+
+    const chunkSize = 500;
+    for (let i = 0; i < uniqueKeys.length; i += chunkSize) {
+      const chunk = uniqueKeys.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.database.db
+        .prepare(`SELECT genres, styles, moods FROM tracks WHERE rating_key IN (${placeholders})`)
+        .all(...chunk) as Array<{ genres: string; styles: string; moods: string }>;
+      for (const row of rows) {
+        addTags(genreMap, row.genres);
+        addTags(styleMap, row.styles);
+        addTags(moodMap, row.moods);
+      }
+    }
+
+    const sortTags = (map: Map<string, string>) =>
+      Array.from(map.values()).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+
+    return {
+      genres: sortTags(genreMap),
+      styles: sortTags(styleMap),
+      moods: sortTags(moodMap),
+    };
+  }
+
   getStats(): { totalTracks: number; totalArtists: number; totalAlbums: number } {
     const row = this.database.db
       .prepare(
