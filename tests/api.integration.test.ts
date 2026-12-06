@@ -440,6 +440,29 @@ describe('PlexBrainz HTTP API Integration', () => {
     const pulledBody = (await pullOkRes.json()) as { playlist: PlaylistDetail };
     assert.equal(pulledBody.playlist.tracks.length, 2);
 
+    // Continue chaining on the imported synced playlist -> adds track 30 and marks modified
+    const continueRes = await fetch(`${baseUrl}/api/playlists/${importedId}/continue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ additionalTracks: 1 }),
+    });
+    assert.equal(continueRes.status, 200);
+    const continueBody = (await continueRes.json()) as {
+      playlist: PlaylistDetail;
+      stopReason: string;
+    };
+    assert.equal(continueBody.stopReason, 'limit_reached');
+    assert.equal(continueBody.playlist.tracks.length, 3);
+    assert.equal(continueBody.playlist.status, 'modified');
+
+    // Validation error when neither additionalTracks nor targetLimit is provided
+    const badContinueRes = await fetch(`${baseUrl}/api/playlists/${importedId}/continue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(badContinueRes.status, 400);
+
     // 11. Delete imported playlist from both PlexBrainz and Plex
     const deleteBothRes = await fetch(`${baseUrl}/api/playlists/${importedId}?deleteFromPlex=1`, {
       method: 'DELETE',

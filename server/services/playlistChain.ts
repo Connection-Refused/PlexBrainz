@@ -11,6 +11,8 @@ import type {
   ChainStopReason,
   LibraryTrack,
   PlaylistDetail,
+  PlaylistStatus,
+  PlaylistTrack,
 } from '../../shared/types.js';
 
 export interface PlaylistChainOptions {
@@ -29,6 +31,16 @@ export interface GeneratePlaylistParams {
   seedRatingKey: string;
   limit: number;
   name?: string;
+  onEvent?: (event: ChainStepEvent) => void;
+  signal?: AbortSignal;
+}
+
+export interface ContinuePlaylistParams {
+  playlistId: number;
+  additionalTracks?: number;
+  targetLimit?: number;
+  seedRatingKey?: string;
+  fallbackToEarlierTracks?: boolean;
   onEvent?: (event: ChainStepEvent) => void;
   signal?: AbortSignal;
 }
@@ -326,6 +338,30 @@ export class PlaylistChainService {
     return { freshMatch, cooldownFallback };
   }
 
+  private toLibraryTrack(track: PlaylistTrack): LibraryTrack {
+    const cached = this.trackRepo.getByRatingKey(track.ratingKey);
+    if (cached) return cached;
+    return {
+      ratingKey: track.ratingKey,
+      sectionId: '',
+      title: track.title,
+      artist: track.artist,
+      albumArtist: track.artist,
+      album: track.album,
+      durationMs: track.durationMs,
+      trackNumber: null,
+      discNumber: null,
+      year: null,
+      thumb: track.thumb,
+      mbid: null,
+      artistMbid: null,
+      genres: [],
+      styles: [],
+      moods: [],
+      syncedAt: '',
+    };
+  }
+
   /**
    * Builds a playlist sequentially by chaining ListenBrainz `similar-recordings` calls:
    * 1. Start with the selected Plex seed track (resolving its MusicBrainz Recording MBID if needed).
@@ -397,8 +433,188 @@ export class PlaylistChainService {
       `Building "${playlistName}" (target ${targetLimit}) from "${seedTrack.title}" by ${seedTrack.artist} (mbid: ${seedTrack.mbid ?? 'none'})`,
     );
 
-    let currentSeed: LibraryTrack = seedTrack;
-    let currentCount = 1;
+    return this.runChainLoop({
+      playlistId,
+      anchorSeed: seedTrack,
+      initialSeed: seedTrack,
+      initialCount: 1,
+      targetLimit,
+      usedRatingKeys,
+      usedCanonicalKeys,
+      recentArtists,
+      completionStatus: () => 'draft',
+      onEvent: params.onEvent,
+      signal: params.signal,
+    });
+  }
+
+  /**
+   * Continues ListenBrainz chaining on any existing playlist (draft, synced, modified,
+   * dead-ended, cancelled, or imported), preserving deduplication and artist cooldown state.
+   */
+  async continuePlaylist(params: ContinuePlaylistParams): Promise<GeneratePlaylistResult> {
+    const playlist = this.playlistRepo.getPlaylist(params.playlistId);
+    if (!playlist) {
+      throw new Error(`Playlist #${params.playlistId} not found.`);
+    }
+
+    const initialCount = playlist.tracks.length;
+    if (initialCount === 0) {
+      throw new Error(`Playlist "${playlist.name}" has no tracks to chain from.`);
+    }
+    if (initialCount >= this.maxLimit) {
+      throw new Error(
+        `Playlist "${playlist.name}" already has ${initialCount} tracks (maximum is ${this.maxLimit}).`,
+      );
+    }
+
+    let targetLimit: number;
+    if (params.additionalTracks !== undefined) {
+      const add = Math.floor(Number(params.additionalTracks));
+      if (!Number.isFinite(add) || add < 1) {
+        throw new Error('additionalTracks must be an integer of at least 1.');
+      }
+      targetLimit = initialCount + add;
+    } else if (params.targetLimit !== undefined) {
+      const limit = Math.floor(Number(params.targetLimit));
+      if (!Number.isFinite(limit) || limit <= initialCount) {
+        throw new Error(
+          `targetLimit must be an integer greater than current track count (${initialCount}).`,
+        );
+      }
+      targetLimit = limit;
+    } else {
+      throw new Error('Either additionalTracks or targetLimit is required.');
+    }
+
+    if (targetLimit > this.maxLimit) {
+      throw new Error(
+        `Target playlist limit (${targetLimit}) cannot exceed maximum of ${this.maxLimit}.`,
+      );
+    }
+
+    let initialSeed: LibraryTrack;
+    if (params.seedRatingKey) {
+      const inPlaylist = playlist.tracks.find((t) => t.ratingKey === params.seedRatingKey);
+      if (inPlaylist) {
+        initialSeed = this.toLibraryTrack(inPlaylist);
+      } else {
+        const fromRepo = this.trackRepo.getByRatingKey(params.seedRatingKey);
+        if (!fromRepo) {
+          throw new Error(
+            `Seed track (${params.seedRatingKey}) was not found in the playlist or local Plex library.`,
+          );
+        }
+        initialSeed = fromRepo;
+      }
+    } else {
+      const lastTrack = playlist.tracks[playlist.tracks.length - 1]!;
+      initialSeed = this.toLibraryTrack(lastTrack);
+    }
+
+    const anchorSeed =
+      (playlist.seedRatingKey ? this.trackRepo.getByRatingKey(playlist.seedRatingKey) : null) ??
+      initialSeed;
+
+    const usedRatingKeys = new Set<string>();
+    const usedCanonicalKeys = new Set<string>();
+    for (const track of playlist.tracks) {
+      usedRatingKeys.add(track.ratingKey);
+      usedCanonicalKeys.add(buildCanonicalTrackKey(track.artist, track.title));
+    }
+
+    const recentArtists: string[] = [];
+    if (this.artistCooldown > 0) {
+      for (const track of playlist.tracks.slice(-this.artistCooldown)) {
+        this.pushRecentArtist(recentArtists, track.artist);
+      }
+    }
+
+    const fallbackSeeds = params.fallbackToEarlierTracks
+      ? [...playlist.tracks]
+          .reverse()
+          .filter((t) => t.ratingKey !== initialSeed.ratingKey)
+          .map((t) => this.toLibraryTrack(t))
+      : undefined;
+
+    const previousStatus = playlist.status;
+    this.playlistRepo.updatePlaylist(playlist.id, {
+      status: 'building',
+      targetLimit,
+      stopReason: null,
+    });
+
+    params.onEvent?.({
+      type: 'started',
+      playlistId: playlist.id,
+      currentCount: initialCount,
+      targetLimit,
+      seedTrack: {
+        ratingKey: initialSeed.ratingKey,
+        title: initialSeed.title,
+        artist: initialSeed.artist,
+      },
+      message: `Continuing chain from "${initialSeed.title}" by ${initialSeed.artist} (${initialCount}/${targetLimit} tracks)`,
+    });
+
+    this.logger?.info(
+      'playlist-chain',
+      `Continuing "${playlist.name}" (${initialCount} -> ${targetLimit}) from "${initialSeed.title}" by ${initialSeed.artist} (mbid: ${initialSeed.mbid ?? 'none'})`,
+    );
+
+    return this.runChainLoop({
+      playlistId: playlist.id,
+      anchorSeed,
+      initialSeed,
+      initialCount,
+      targetLimit,
+      usedRatingKeys,
+      usedCanonicalKeys,
+      recentArtists,
+      fallbackSeeds,
+      completionStatus: (addedCount) => {
+        if (playlist.plexPlaylistId) {
+          if (addedCount > 0) return 'modified';
+          return previousStatus === 'synced'
+            ? 'synced'
+            : previousStatus === 'modified'
+              ? 'modified'
+              : 'draft';
+        }
+        return 'draft';
+      },
+      onEvent: params.onEvent,
+      signal: params.signal,
+    });
+  }
+
+  private async runChainLoop(params: {
+    playlistId: number;
+    anchorSeed: LibraryTrack;
+    initialSeed: LibraryTrack;
+    initialCount: number;
+    targetLimit: number;
+    usedRatingKeys: Set<string>;
+    usedCanonicalKeys: Set<string>;
+    recentArtists: string[];
+    fallbackSeeds?: LibraryTrack[];
+    completionStatus: (addedCount: number) => PlaylistStatus;
+    onEvent?: (event: ChainStepEvent) => void;
+    signal?: AbortSignal;
+  }): Promise<GeneratePlaylistResult> {
+    const {
+      playlistId,
+      anchorSeed,
+      usedRatingKeys,
+      usedCanonicalKeys,
+      recentArtists,
+      targetLimit,
+    } = params;
+    const fallbackSeeds = params.fallbackSeeds ? [...params.fallbackSeeds] : [];
+
+    let currentSeed: LibraryTrack = params.initialSeed;
+    let currentCount = params.initialCount;
+    let addedCount = 0;
     let hopsPerformed = 0;
     let totalCandidatesChecked = 0;
     let totalSkippedMissing = 0;
@@ -555,7 +771,7 @@ export class PlaylistChainService {
         if (!matchedNext) {
           const artistTier = await this.trySimilarArtistsTier({
             currentSeed,
-            anchorSeed: seedTrack,
+            anchorSeed,
             usedRatingKeys,
             usedCanonicalKeys,
             recentArtists,
@@ -575,7 +791,7 @@ export class PlaylistChainService {
         if (!matchedNext) {
           const localTier = this.tryLocalMetadataTier({
             currentSeed,
-            anchorSeed: seedTrack,
+            anchorSeed,
             usedRatingKeys,
             usedCanonicalKeys,
             recentArtists,
@@ -599,6 +815,16 @@ export class PlaylistChainService {
         }
 
         if (!matchedNext) {
+          if (fallbackSeeds.length > 0) {
+            const nextFallback = fallbackSeeds.shift()!;
+            this.logger?.info(
+              'playlist-chain',
+              `Hop #${hopsPerformed}: Dead end after "${currentSeed.title}" by ${currentSeed.artist}; falling back to earlier track "${nextFallback.title}" by ${nextFallback.artist}.`,
+            );
+            currentSeed = nextFallback;
+            continue;
+          }
+
           stopReason = 'dead_end';
           this.logger?.warn(
             'playlist-chain',
@@ -639,6 +865,7 @@ export class PlaylistChainService {
         usedCanonicalKeys.add(buildCanonicalTrackKey(matchedNext.artist, matchedNext.title));
         this.pushRecentArtist(recentArtists, matchedNext.artist);
         currentCount += 1;
+        addedCount += 1;
 
         const previousSeed = currentSeed;
         currentSeed = matchedNext;
@@ -670,7 +897,7 @@ export class PlaylistChainService {
         stopReason = 'cancelled';
       } else {
         this.playlistRepo.updatePlaylist(playlistId, {
-          status: 'draft',
+          status: params.completionStatus(addedCount),
           stopReason: 'error',
         });
         const message = err instanceof Error ? err.message : String(err);
@@ -688,7 +915,7 @@ export class PlaylistChainService {
     }
 
     this.playlistRepo.updatePlaylist(playlistId, {
-      status: 'draft',
+      status: params.completionStatus(addedCount),
       stopReason,
     });
 

@@ -4,7 +4,7 @@ import type { PlaylistRepo } from '../db/playlistRepo.js';
 import type { PlaylistChainService } from '../services/playlistChain.js';
 import { PlaylistSyncError, type PlaylistSyncService } from '../services/playlistSync.js';
 import { PlexClientError } from '../services/plexClient.js';
-import type { GeneratePlaylistRequest } from '../../shared/types.js';
+import type { ContinueChainRequest, GeneratePlaylistRequest } from '../../shared/types.js';
 
 function parseIdParam(raw: unknown): number | null {
   const n = Number(raw);
@@ -179,6 +179,113 @@ export function createPlaylistsRouter(deps: {
         message.includes('not found') ||
         message.includes('not configured') ||
         message.includes('must be an integer')
+          ? 400
+          : 502;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  router.post('/:id/continue', async (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid playlist ID.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Partial<ContinueChainRequest>;
+    const additionalTracks =
+      body.additionalTracks !== undefined ? Number(body.additionalTracks) : undefined;
+    const targetLimit = body.targetLimit !== undefined ? Number(body.targetLimit) : undefined;
+    const seedRatingKey =
+      typeof body.seedRatingKey === 'string' && body.seedRatingKey.trim()
+        ? body.seedRatingKey.trim()
+        : undefined;
+    const fallbackToEarlierTracks = Boolean(body.fallbackToEarlierTracks);
+
+    if (additionalTracks === undefined && targetLimit === undefined) {
+      res.status(400).json({ error: 'Either additionalTracks or targetLimit is required.' });
+      return;
+    }
+    if (
+      additionalTracks !== undefined &&
+      (!Number.isInteger(additionalTracks) || additionalTracks < 1 || additionalTracks > 200)
+    ) {
+      res.status(400).json({ error: 'additionalTracks must be an integer between 1 and 200.' });
+      return;
+    }
+    if (
+      targetLimit !== undefined &&
+      (!Number.isInteger(targetLimit) || targetLimit < 1 || targetLimit > 200)
+    ) {
+      res.status(400).json({ error: 'targetLimit must be an integer between 1 and 200.' });
+      return;
+    }
+
+    const wantsStream =
+      req.query.stream === '1' ||
+      (typeof req.headers.accept === 'string' && req.headers.accept.includes('text/event-stream'));
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    if (wantsStream) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+
+      const writeEvent = (eventName: string, payload: unknown) => {
+        if (!res.writableEnded) {
+          res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+        }
+      };
+
+      try {
+        const result = await deps.playlistChain.continuePlaylist({
+          playlistId: id,
+          additionalTracks,
+          targetLimit,
+          seedRatingKey,
+          fallbackToEarlierTracks,
+          signal: abortController.signal,
+          onEvent: (event) => writeEvent('progress', event),
+        });
+        writeEvent('done', result);
+      } catch (err) {
+        writeEvent('error', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        if (!res.writableEnded) {
+          res.end();
+        }
+      }
+      return;
+    }
+
+    try {
+      const result = await deps.playlistChain.continuePlaylist({
+        playlistId: id,
+        additionalTracks,
+        targetLimit,
+        seedRatingKey,
+        fallbackToEarlierTracks,
+        signal: abortController.signal,
+      });
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const status = message.includes('not found')
+        ? 404
+        : message.includes('no tracks') ||
+            message.includes('already has') ||
+            message.includes('must be') ||
+            message.includes('cannot exceed') ||
+            message.includes('required')
           ? 400
           : 502;
       res.status(status).json({ error: message });

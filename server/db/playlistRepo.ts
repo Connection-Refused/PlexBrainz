@@ -464,6 +464,7 @@ export class PlaylistRepo {
     id: number,
     patch: {
       name?: string;
+      targetLimit?: number;
       status?: PlaylistStatus;
       stopReason?: ChainStopReason | null;
       plexPlaylistId?: string | null;
@@ -475,6 +476,8 @@ export class PlaylistRepo {
 
     const now = new Date().toISOString();
     const nextName = patch.name !== undefined ? patch.name.trim() : existing.name;
+    const nextTargetLimit =
+      patch.targetLimit !== undefined ? patch.targetLimit : existing.targetLimit;
     let nextStatus = patch.status ?? existing.status;
     if (patch.name !== undefined && patch.name.trim() !== existing.name && patch.status === undefined) {
       if (existing.status === 'synced') {
@@ -493,6 +496,7 @@ export class PlaylistRepo {
       .prepare(
         `UPDATE playlists
          SET name = ?,
+             target_limit = ?,
              status = ?,
              stop_reason = ?,
              plex_playlist_id = ?,
@@ -502,6 +506,7 @@ export class PlaylistRepo {
       )
       .run(
         nextName,
+        nextTargetLimit,
         nextStatus,
         nextStopReason,
         nextPlexPlaylistId,

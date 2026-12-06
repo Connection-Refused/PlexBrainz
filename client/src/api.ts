@@ -2,6 +2,7 @@ import type {
   AppVersionInfo,
   BulkImportPlexPlaylistsResult,
   ChainStepEvent,
+  ContinueChainRequest,
   GeneratePlaylistRequest,
   ImportPlexPlaylistResult,
   LibraryStatus,
@@ -250,16 +251,13 @@ export interface GenerateStreamResult {
   totalSkippedDuplicate: number;
 }
 
-/**
- * Generates a playlist via SSE streaming so the UI displays real-time sequential
- * ListenBrainz chaining progress and supports cancellation while preserving local drafts.
- */
-export async function generatePlaylistStream(
-  payload: GeneratePlaylistRequest,
+async function readChainSseStream(
+  url: string,
+  payload: unknown,
   onProgress: (event: ChainStepEvent) => void,
   signal?: AbortSignal,
 ): Promise<GenerateStreamResult> {
-  const res = await fetch('/api/playlists/generate?stream=1', {
+  const res = await fetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -271,7 +269,7 @@ export async function generatePlaylistStream(
 
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || `Playlist generation failed (HTTP ${res.status})`);
+    throw new Error(errBody.error || `Playlist chaining failed (HTTP ${res.status})`);
   }
 
   if (!res.body) {
@@ -303,7 +301,7 @@ export async function generatePlaylistStream(
     } else if (eventName === 'done') {
       finalResult = parsed as GenerateStreamResult;
     } else if (eventName === 'error') {
-      streamError = parsed.error || 'Playlist generation failed.';
+      streamError = parsed.error || 'Playlist chaining failed.';
     }
   };
 
@@ -331,9 +329,38 @@ export async function generatePlaylistStream(
     throw new Error(streamError);
   }
   if (!finalResult) {
-    throw new Error('Playlist generation stream closed before completing.');
+    throw new Error('Playlist chaining stream closed before completing.');
   }
   return finalResult;
+}
+
+/**
+ * Generates a playlist via SSE streaming so the UI displays real-time sequential
+ * ListenBrainz chaining progress and supports cancellation while preserving local drafts.
+ */
+export async function generatePlaylistStream(
+  payload: GeneratePlaylistRequest,
+  onProgress: (event: ChainStepEvent) => void,
+  signal?: AbortSignal,
+): Promise<GenerateStreamResult> {
+  return readChainSseStream('/api/playlists/generate?stream=1', payload, onProgress, signal);
+}
+
+/**
+ * Continues ListenBrainz chaining on an existing playlist via SSE streaming.
+ */
+export async function continuePlaylistStream(
+  playlistId: number,
+  payload: ContinueChainRequest,
+  onProgress: (event: ChainStepEvent) => void,
+  signal?: AbortSignal,
+): Promise<GenerateStreamResult> {
+  return readChainSseStream(
+    `/api/playlists/${playlistId}/continue?stream=1`,
+    payload,
+    onProgress,
+    signal,
+  );
 }
 
 export function formatDuration(ms: number): string {

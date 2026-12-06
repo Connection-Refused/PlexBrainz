@@ -579,4 +579,141 @@ describe('Sequential ListenBrainz Chaining Algorithm', () => {
       database.close();
     }
   });
+
+  it('continues chaining from the last track while preserving deduplication and artist cooldown', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+
+      trackRepo.syncLibrarySnapshot([
+        makeTrack('1', 'Daft Punk', 'Digital Love', 'Discovery', 'mbid-1'),
+        makeTrack('2', 'Justice', 'D.A.N.C.E.', 'Cross', 'mbid-2'),
+        makeTrack('2b', 'Justice', 'Genesis', 'Cross', 'mbid-2b'),
+        makeTrack('3', 'Phoenix', 'Lisztomania', 'Wolfgang Amadeus Phoenix', 'mbid-3'),
+        makeTrack('4', 'MGMT', 'Kids', 'Oracular Spectacular', 'mbid-4'),
+      ]);
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString());
+        if (url.pathname === '/similar-recordings/json') {
+          const body = parseJsonBody<Array<{ recording_mbids?: string[] }>>(init);
+          const seedMbid = body[0]?.recording_mbids?.[0] ?? '';
+          if (seedMbid === 'mbid-1') {
+            return jsonResponse([
+              { recording_mbid: 'mbid-2', recording_name: 'D.A.N.C.E.', artist_credit_name: 'Justice', score: 500 },
+            ]);
+          }
+          if (seedMbid === 'mbid-2') {
+            return jsonResponse([
+              { recording_mbid: 'mbid-1', recording_name: 'Digital Love', artist_credit_name: 'Daft Punk', score: 500 },
+              { recording_mbid: 'mbid-2b', recording_name: 'Genesis', artist_credit_name: 'Justice', score: 480 },
+              { recording_mbid: 'mbid-3', recording_name: 'Lisztomania', artist_credit_name: 'Phoenix', score: 450 },
+            ]);
+          }
+          if (seedMbid === 'mbid-3') {
+            return jsonResponse([
+              { recording_mbid: 'mbid-4', recording_name: 'Kids', artist_credit_name: 'MGMT', score: 420 },
+            ]);
+          }
+        }
+        return jsonResponse([]);
+      };
+
+      const chainService = new PlaylistChainService(
+        trackRepo,
+        playlistRepo,
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        { requestDelayMs: 0, artistCooldown: 2 },
+      );
+
+      const initial = await chainService.generatePlaylist({ seedRatingKey: '1', limit: 2 });
+      assert.deepEqual(
+        initial.playlist.tracks.map((t) => t.ratingKey),
+        ['1', '2'],
+      );
+
+      const continued = await chainService.continuePlaylist({
+        playlistId: initial.playlist.id,
+        additionalTracks: 2,
+      });
+
+      assert.equal(continued.stopReason, 'limit_reached');
+      assert.equal(continued.playlist.targetLimit, 4);
+      assert.deepEqual(
+        continued.playlist.tracks.map((t) => t.ratingKey),
+        ['1', '2', '3', '4'],
+      );
+    } finally {
+      database.close();
+    }
+  });
+
+  it('falls back to earlier tracks on dead end when fallbackToEarlierTracks is enabled', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+
+      trackRepo.syncLibrarySnapshot([
+        { ...makeTrack('1', 'Daft Punk', 'Digital Love', 'Discovery', 'mbid-1'), year: null },
+        { ...makeTrack('2', 'Justice', 'D.A.N.C.E.', 'Cross', 'mbid-2'), year: null },
+        { ...makeTrack('3', 'Phoenix', 'Lisztomania', 'Wolfgang Amadeus Phoenix', 'mbid-3'), year: null },
+      ]);
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString());
+        if (url.pathname === '/similar-recordings/json') {
+          const body = parseJsonBody<Array<{ recording_mbids?: string[] }>>(init);
+          const seedMbid = body[0]?.recording_mbids?.[0] ?? '';
+          if (seedMbid === 'mbid-2') {
+            return jsonResponse([]);
+          }
+          if (seedMbid === 'mbid-1') {
+            return jsonResponse([
+              { recording_mbid: 'mbid-3', recording_name: 'Lisztomania', artist_credit_name: 'Phoenix', score: 450 },
+            ]);
+          }
+        }
+        return jsonResponse([]);
+      };
+
+      const chainService = new PlaylistChainService(
+        trackRepo,
+        playlistRepo,
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        { requestDelayMs: 0, artistCooldown: 1 },
+      );
+
+      const created = playlistRepo.createPlaylist({
+        name: 'Manual Draft',
+        seedRatingKey: '1',
+        targetLimit: 2,
+      });
+      playlistRepo.addLibraryTrack(created.id, trackRepo.getByRatingKey('1')!);
+      playlistRepo.addLibraryTrack(created.id, trackRepo.getByRatingKey('2')!);
+
+      const deadEndRes = await chainService.continuePlaylist({
+        playlistId: created.id,
+        targetLimit: 3,
+        fallbackToEarlierTracks: false,
+      });
+      assert.equal(deadEndRes.stopReason, 'dead_end');
+      assert.equal(deadEndRes.playlist.tracks.length, 2);
+
+      const fallbackRes = await chainService.continuePlaylist({
+        playlistId: created.id,
+        targetLimit: 3,
+        seedRatingKey: '2',
+        fallbackToEarlierTracks: true,
+      });
+      assert.equal(fallbackRes.stopReason, 'limit_reached');
+      assert.deepEqual(
+        fallbackRes.playlist.tracks.map((t) => t.ratingKey),
+        ['1', '2', '3'],
+      );
+    } finally {
+      database.close();
+    }
+  });
 });

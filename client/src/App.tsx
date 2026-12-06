@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AppVersionInfo,
   ChainStepEvent,
+  ContinueChainRequest,
   LibraryStatus,
   PlaylistDetail,
   PlaylistSummary,
@@ -11,6 +12,7 @@ import type {
 import {
   ApiError,
   addTrackToPlaylistApi,
+  continuePlaylistStream,
   deletePlaylistApi,
   fetchAppVersion,
   fetchLibraryStatus,
@@ -248,6 +250,69 @@ export function App() {
     buildAbortRef.current?.abort();
   };
 
+  const handleContinueChain = async (params: ContinueChainRequest) => {
+    if (!activePlaylist) return;
+    const playlistId = activePlaylist.id;
+    const initialCount = activePlaylist.tracks.length;
+    const expectedTarget =
+      params.targetLimit ?? initialCount + (params.additionalTracks ?? 10);
+
+    buildAbortRef.current?.abort();
+    const controller = new AbortController();
+    buildAbortRef.current = controller;
+
+    setBuilding(true);
+    setBuildTarget(expectedTarget);
+    setBuildCurrent(initialCount);
+    setBuildEvents([]);
+    setBanner(null);
+
+    try {
+      const result = await continuePlaylistStream(
+        playlistId,
+        params,
+        (event) => {
+          setBuildCurrent(event.currentCount);
+          setBuildEvents((prev) => [...prev, event]);
+        },
+        controller.signal,
+      );
+
+      await refreshSidebarLists(result.playlist);
+
+      if (result.stopReason === 'dead_end') {
+        announceSuccess(
+          `Continued "${result.playlist.name}" to ${result.playlist.tracks.length} tracks (reached end of local ListenBrainz matches).`,
+        );
+      } else if (result.stopReason === 'cancelled') {
+        announceSuccess(
+          `Stopped early and saved "${result.playlist.name}" with ${result.playlist.tracks.length} tracks locally.`,
+        );
+      } else {
+        announceSuccess(
+          `Continued "${result.playlist.name}" to ${result.playlist.tracks.length} tracks!`,
+        );
+      }
+    } catch (err) {
+      if (controller.signal.aborted) {
+        const refreshedDetail = await fetchPlaylistDetail(playlistId).catch(() => null);
+        if (refreshedDetail) setActivePlaylist(refreshedDetail);
+        const refreshed = await fetchPlaylists().catch(() => null);
+        if (refreshed) setPlaylists(refreshed);
+        announceSuccess('Chaining stopped. Partial playlist saved locally.');
+      } else {
+        announceError(err instanceof Error ? err.message : 'Failed to continue playlist chain.');
+        const refreshedDetail = await fetchPlaylistDetail(playlistId).catch(() => null);
+        if (refreshedDetail) setActivePlaylist(refreshedDetail);
+        const refreshed = await fetchPlaylists().catch(() => null);
+        if (refreshed) setPlaylists(refreshed);
+      }
+    } finally {
+      setBuilding(false);
+      buildAbortRef.current = null;
+    }
+  };
+
   const refreshSidebarLists = async (updated: PlaylistDetail) => {
     setActivePlaylist(updated);
     const list = await fetchPlaylists();
@@ -461,12 +526,14 @@ export function App() {
           {activePlaylist ? (
             <PlaylistEditor
               playlist={activePlaylist}
+              building={building}
               syncingToPlex={syncingPlaylist}
               pullingFromPlex={pullingPlaylist}
               onRename={handleRenamePlaylist}
               onMoveTrack={handleMoveTrack}
               onRemoveTrack={handleRemoveTrack}
               onAddTrack={handleAddTrack}
+              onContinueChain={(params) => void handleContinueChain(params)}
               onSyncToPlex={handleSyncPlaylistToPlex}
               onPullFromPlex={handlePullPlexPlaylist}
               onNewChain={() => {

@@ -132,6 +132,13 @@ export interface GeneratePlaylistRequest {
   name?: string;
 }
 
+export interface ContinueChainRequest {
+  additionalTracks?: number;
+  targetLimit?: number;
+  seedRatingKey?: string;
+  fallbackToEarlierTracks?: boolean;
+}
+
 export interface PlexTestResult {
   ok: boolean;
   friendlyName?: string;
