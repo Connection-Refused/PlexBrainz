@@ -12,7 +12,15 @@ import {
   toChainControlOptions,
   type ChainControlsValue,
 } from './ChainControlsPanel';
-import { AlertIcon, CheckCircleIcon, SearchIcon, SparkChainIcon } from './Icons';
+import {
+  AlertIcon,
+  ArrowDownIcon,
+  ArrowUpIcon,
+  CheckCircleIcon,
+  CloseIcon,
+  SearchIcon,
+  SparkChainIcon,
+} from './Icons';
 import { TrackArt } from './TrackArt';
 
 interface SeedSearchProps {
@@ -44,7 +52,8 @@ export function SeedSearch({
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
 
-  const [selectedSeed, setSelectedSeed] = useState<LibraryTrack | null>(null);
+  const [selectedSeeds, setSelectedSeeds] = useState<LibraryTrack[]>([]);
+  const [seedMode, setSeedMode] = useState<'blend' | 'bridge'>('blend');
   const [limitValue, setLimitValue] = useState('20');
   const [playlistName, setPlaylistName] = useState('');
   const [chainControls, setChainControls] = useState<ChainControlsValue>(() =>
@@ -96,16 +105,59 @@ export function SeedSearch({
     return () => clearTimeout(timer);
   }, [query, libraryTrackCount]);
 
-  const validateLimit = (raw: string): string | null => {
+  const minLimit = Math.max(2, selectedSeeds.length);
+
+  const validateLimit = (raw: string, currentMin = minLimit): string | null => {
     const trimmed = raw.trim();
     if (!trimmed) {
-      return 'Enter how many tracks you want in the playlist (between 2 and 200).';
+      return `Enter how many tracks you want in the playlist (between ${currentMin} and 200).`;
     }
     const parsed = Number(trimmed);
-    if (!Number.isInteger(parsed) || parsed < 2 || parsed > 200) {
-      return 'Playlist limit must be a whole number between 2 and 200.';
+    if (!Number.isInteger(parsed) || parsed < currentMin || parsed > 200) {
+      return `Playlist limit must be a whole number between ${currentMin} and 200.`;
     }
     return null;
+  };
+
+  const toggleSeed = (track: LibraryTrack) => {
+    setSelectedSeeds((prev) => {
+      const exists = prev.some((s) => s.ratingKey === track.ratingKey);
+      const next = exists
+        ? prev.filter((s) => s.ratingKey !== track.ratingKey)
+        : [...prev, track];
+      if (limitError) {
+        setLimitError(validateLimit(limitValue, Math.max(2, next.length)));
+      }
+      return next;
+    });
+    setSeedError(null);
+  };
+
+  const moveSeed = (index: number, direction: -1 | 1) => {
+    setSelectedSeeds((prev) => {
+      const target = index + direction;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const [item] = next.splice(index, 1);
+      if (item) next.splice(target, 0, item);
+      return next;
+    });
+  };
+
+  const getDefaultPlaylistPlaceholder = (): string => {
+    if (selectedSeeds.length === 0) return 'Late Night Synth Chain';
+    const first = selectedSeeds[0]!;
+    if (selectedSeeds.length === 1) {
+      return `${first.title} — ${first.artist} Radio`;
+    }
+    const last = selectedSeeds[selectedSeeds.length - 1]!;
+    if (seedMode === 'bridge') {
+      return `${first.title} → ${last.title} Bridge`;
+    }
+    if (selectedSeeds.length === 2) {
+      return `${first.title} × ${last.title} Blend`;
+    }
+    return `${first.title} + ${selectedSeeds.length - 1} more Blend`;
   };
 
   const handleSearchSubmit = (e: FormEvent) => {
@@ -117,9 +169,10 @@ export function SeedSearch({
     e.preventDefault();
 
     const nextLimitErr = validateLimit(limitValue);
-    const nextSeedErr = selectedSeed
-      ? null
-      : 'Select a seed track from your Plex library before building a playlist.';
+    const nextSeedErr =
+      selectedSeeds.length > 0
+        ? null
+        : 'Select at least one seed track from your Plex library before building a playlist.';
 
     setSeedError(nextSeedErr);
     setLimitError(nextLimitErr);
@@ -133,8 +186,11 @@ export function SeedSearch({
       return;
     }
 
+    const seedRatingKeys = selectedSeeds.map((s) => s.ratingKey);
     onGenerate({
-      seedRatingKey: selectedSeed!.ratingKey,
+      seedRatingKey: seedRatingKeys[0]!,
+      seedRatingKeys,
+      ...(selectedSeeds.length >= 2 ? { seedMode } : {}),
       limit: Number(limitValue.trim()),
       name: playlistName.trim() || undefined,
       ...toChainControlOptions(chainControls),
@@ -174,7 +230,7 @@ export function SeedSearch({
       <div className="builder-grid">
         <section className="panel">
           <h2 id="seed-search-heading" className="panel-heading">
-            1. Choose a Seed Track
+            1. Choose Seed Track(s)
           </h2>
 
           <search>
@@ -234,7 +290,8 @@ export function SeedSearch({
 
           <ul className="track-results scroller" role="list">
             {tracks.map((track) => {
-              const isSelected = selectedSeed?.ratingKey === track.ratingKey;
+              const seedIndex = selectedSeeds.findIndex((s) => s.ratingKey === track.ratingKey);
+              const isSelected = seedIndex !== -1;
               return (
                 <li
                   key={track.ratingKey}
@@ -253,24 +310,21 @@ export function SeedSearch({
                     type="button"
                     className={`btn btn-sm${isSelected ? ' btn-primary' : ''}`}
                     aria-pressed={isSelected}
-                    onClick={() => {
-                      setSelectedSeed(track);
-                      setSeedError(null);
-                    }}
+                    onClick={() => toggleSeed(track)}
                   >
                     {isSelected ? (
                       <>
                         <CheckCircleIcon size={14} />
                         <span>
-                          Selected{' '}
+                          {selectedSeeds.length > 1 ? `Seed #${seedIndex + 1}` : 'Selected'}{' '}
                           <span className="visually-hidden">
-                            {track.title} by {track.artist}
+                            {track.title} by {track.artist} (click to remove)
                           </span>
                         </span>
                       </>
                     ) : (
                       <span>
-                        Select{' '}
+                        {selectedSeeds.length > 0 ? 'Add Seed' : 'Select'}{' '}
                         <span className="visually-hidden">
                           {track.title} by {track.artist} as seed
                         </span>
@@ -297,25 +351,128 @@ export function SeedSearch({
             onSubmit={handleBuildSubmit}
           >
             <div>
-              <p className="field-hint" style={{ marginBottom: '0.45rem' }}>
-                Seed track (track #1 of your playlist)
-              </p>
-              {selectedSeed ? (
-                <div className="seed-preview">
-                  <TrackArt ratingKey={selectedSeed.ratingKey} thumb={selectedSeed.thumb} />
-                  <div className="track-info">
-                    <div className="track-title">{selectedSeed.title}</div>
-                    <div className="track-meta">
-                      {selectedSeed.artist}
-                      {selectedSeed.album ? ` · ${selectedSeed.album}` : ''}
-                    </div>
-                  </div>
-                </div>
+              <div className="seed-header-row">
+                <p className="field-hint">
+                  {selectedSeeds.length <= 1
+                    ? 'Seed track (select 2 or more tracks on the left to blend or bridge)'
+                    : `${selectedSeeds.length} seed tracks selected`}
+                </p>
+                {selectedSeeds.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setSelectedSeeds([])}
+                  >
+                    Clear all
+                  </button>
+                )}
+              </div>
+
+              {selectedSeeds.length > 0 ? (
+                <ul className="seed-list" role="list">
+                  {selectedSeeds.map((seed, idx) => {
+                    const roleLabel =
+                      selectedSeeds.length >= 2 && seedMode === 'bridge'
+                        ? idx === 0
+                          ? 'Start'
+                          : idx === selectedSeeds.length - 1
+                            ? 'End'
+                            : `#${idx + 1}`
+                        : `#${idx + 1}`;
+                    return (
+                      <li key={seed.ratingKey} className="seed-preview">
+                        {selectedSeeds.length > 1 && (
+                          <span className="badge badge-seed">{roleLabel}</span>
+                        )}
+                        <TrackArt ratingKey={seed.ratingKey} thumb={seed.thumb} />
+                        <div className="track-info">
+                          <div className="track-title">{seed.title}</div>
+                          <div className="track-meta">
+                            {seed.artist}
+                            {seed.album ? ` · ${seed.album}` : ''}
+                          </div>
+                        </div>
+                        <div className="seed-item-actions">
+                          {selectedSeeds.length > 1 && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-icon btn-sm"
+                                aria-label={`Move ${seed.title} up`}
+                                disabled={idx === 0}
+                                onClick={() => moveSeed(idx, -1)}
+                              >
+                                <ArrowUpIcon size={14} />
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-icon btn-sm"
+                                aria-label={`Move ${seed.title} down`}
+                                disabled={idx === selectedSeeds.length - 1}
+                                onClick={() => moveSeed(idx, 1)}
+                              >
+                                <ArrowDownIcon size={14} />
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-icon btn-sm"
+                            aria-label={`Remove ${seed.title} from seeds`}
+                            onClick={() => toggleSeed(seed)}
+                          >
+                            <CloseIcon size={14} />
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
               ) : (
                 <div className="seed-empty">
-                  No seed track selected yet. Pick any track from your library on the left.
+                  No seed track selected yet. Pick one or more tracks from your library on the left.
                 </div>
               )}
+
+              {selectedSeeds.length >= 2 && (
+                <fieldset className="seed-mode-fieldset">
+                  <legend className="seed-mode-legend">Multi-seed mode</legend>
+                  <div className="seed-mode-options">
+                    <label className={`seed-mode-option${seedMode === 'blend' ? ' is-active' : ''}`}>
+                      <input
+                        type="radio"
+                        name="seedMode"
+                        value="blend"
+                        checked={seedMode === 'blend'}
+                        onChange={() => setSeedMode('blend')}
+                      />
+                      <div>
+                        <strong>Blend (Interleave)</strong>
+                        <span className="field-hint">
+                          Alternates hops across all seeds with shared deduplication and cooldown.
+                        </span>
+                      </div>
+                    </label>
+                    <label className={`seed-mode-option${seedMode === 'bridge' ? ' is-active' : ''}`}>
+                      <input
+                        type="radio"
+                        name="seedMode"
+                        value="bridge"
+                        checked={seedMode === 'bridge'}
+                        onChange={() => setSeedMode('bridge')}
+                      />
+                      <div>
+                        <strong>Bridge (Start → End)</strong>
+                        <span className="field-hint">
+                          Chains from {selectedSeeds[0]!.title} toward{' '}
+                          {selectedSeeds[selectedSeeds.length - 1]!.title} and lands on it.
+                        </span>
+                      </div>
+                    </label>
+                  </div>
+                </fieldset>
+              )}
+
               {seedError && (
                 <p className="field-error" role="alert">
                   <AlertIcon size={15} />
@@ -341,7 +498,7 @@ export function SeedSearch({
                 name="limit"
                 type="number"
                 inputMode="numeric"
-                min={2}
+                min={minLimit}
                 max={200}
                 step={1}
                 required
@@ -396,11 +553,7 @@ export function SeedSearch({
                 value={playlistName}
                 onChange={(e) => setPlaylistName(e.target.value)}
                 aria-describedby="playlist-name-hint"
-                placeholder={
-                  selectedSeed
-                    ? `${selectedSeed.title} — ${selectedSeed.artist} Radio`
-                    : 'Late Night Synth Chain'
-                }
+                placeholder={getDefaultPlaylistPlaceholder()}
                 enterKeyHint="done"
               />
             </div>

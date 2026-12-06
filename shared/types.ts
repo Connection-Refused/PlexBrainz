@@ -29,6 +29,8 @@ export type PlaylistStatus = 'building' | 'draft' | 'synced' | 'modified';
 
 export type ChainStopReason = 'limit_reached' | 'dead_end' | 'cancelled' | 'error';
 
+export type SeedChainMode = 'single' | 'blend' | 'bridge';
+
 export interface PlaylistTrack {
   id: number;
   playlistId: number;
@@ -48,6 +50,8 @@ export interface PlaylistSummary {
   id: number;
   name: string;
   seedRatingKey: string | null;
+  seedRatingKeys?: string[];
+  seedMode?: SeedChainMode | null;
   targetLimit: number;
   status: PlaylistStatus;
   stopReason: ChainStopReason | null;
@@ -164,7 +168,9 @@ export interface ChainStepEvent {
 }
 
 export interface GeneratePlaylistRequest extends ChainControlOptions {
-  seedRatingKey: string;
+  seedRatingKey?: string;
+  seedRatingKeys?: string[];
+  seedMode?: 'blend' | 'bridge';
   limit: number;
   name?: string;
 }

@@ -566,8 +566,8 @@ export function PlaylistEditor({
             <tbody>
               {playlist.tracks.map((track, idx) => {
                 const isSeed =
-                  playlist.seedRatingKey !== null &&
-                  idx === 0 &&
+                  (playlist.seedRatingKeys?.includes(track.ratingKey) ||
+                    (playlist.seedRatingKey !== null && idx === 0)) &&
                   track.sourceSeedRatingKey === null &&
                   track.matchScore === null;
                 return (

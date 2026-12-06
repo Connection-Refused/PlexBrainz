@@ -337,7 +337,7 @@ describe('PlexBrainz HTTP API Integration', () => {
     );
     const playlistId = genBody.playlist.id;
 
-    // 7. Also verify SSE streaming generation endpoint works cleanly
+    // 7. Also verify SSE streaming generation endpoint works cleanly (and multi-seed blend via API)
     const sseRes = await fetch(`${baseUrl}/api/playlists/generate?stream=1`, {
       method: 'POST',
       headers: {
@@ -350,6 +350,35 @@ describe('PlexBrainz HTTP API Integration', () => {
     const sseText = await sseRes.text();
     assert.ok(sseText.includes('event: progress'));
     assert.ok(sseText.includes('event: done'));
+
+    const multiSeedRes = await fetch(`${baseUrl}/api/playlists/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        seedRatingKeys: ['10', '20'],
+        seedMode: 'blend',
+        limit: 3,
+        artistCooldown: 0,
+      }),
+    });
+    assert.equal(multiSeedRes.status, 201);
+    const multiBody = (await multiSeedRes.json()) as { playlist: PlaylistDetail };
+    assert.deepEqual(multiBody.playlist.seedRatingKeys, ['10', '20']);
+    assert.equal(multiBody.playlist.seedMode, 'blend');
+    assert.deepEqual(
+      multiBody.playlist.tracks.map((t) => t.ratingKey),
+      ['10', '20', '30'],
+    );
+
+    const invalidLimitRes = await fetch(`${baseUrl}/api/playlists/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        seedRatingKeys: ['10', '20', '30'],
+        limit: 2,
+      }),
+    });
+    assert.equal(invalidLimitRes.status, 400);
 
     // 8. Edit local playlist: add manual track, reject duplicate (409), reorder, rename
     const addRes = await fetch(`${baseUrl}/api/playlists/${playlistId}/tracks`, {

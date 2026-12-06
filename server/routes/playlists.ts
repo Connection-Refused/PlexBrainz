@@ -185,16 +185,40 @@ export function createPlaylistsRouter(deps: {
 
   router.post('/generate', async (req, res) => {
     const body = (req.body ?? {}) as Partial<GeneratePlaylistRequest>;
-    const seedRatingKey = typeof body.seedRatingKey === 'string' ? body.seedRatingKey.trim() : '';
+    const singleSeed = typeof body.seedRatingKey === 'string' ? body.seedRatingKey.trim() : '';
+
+    let seedRatingKeys: string[] = [];
+    if (body.seedRatingKeys !== undefined) {
+      if (!Array.isArray(body.seedRatingKeys) || !body.seedRatingKeys.every((k) => typeof k === 'string')) {
+        res.status(400).json({ error: 'seedRatingKeys must be an array of track ratingKey strings.' });
+        return;
+      }
+      seedRatingKeys = Array.from(new Set(body.seedRatingKeys.map((k) => k.trim()).filter(Boolean)));
+    } else if (singleSeed) {
+      seedRatingKeys = [singleSeed];
+    }
+
+    const seedRatingKey = seedRatingKeys[0] ?? singleSeed;
     const limit = Number(body.limit);
     const name = typeof body.name === 'string' ? body.name.trim() : undefined;
+    const seedMode = body.seedMode;
 
-    if (!seedRatingKey) {
-      res.status(400).json({ error: 'seedRatingKey is required.' });
+    if (seedRatingKeys.length === 0) {
+      res.status(400).json({ error: 'seedRatingKey or seedRatingKeys is required.' });
+      return;
+    }
+    if (seedMode !== undefined && seedMode !== 'blend' && seedMode !== 'bridge') {
+      res.status(400).json({ error: 'seedMode must be either "blend" or "bridge".' });
       return;
     }
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
       res.status(400).json({ error: 'limit must be an integer between 1 and 200.' });
+      return;
+    }
+    if (limit < seedRatingKeys.length) {
+      res.status(400).json({
+        error: `limit (${limit}) must be at least the number of selected seed tracks (${seedRatingKeys.length}).`,
+      });
       return;
     }
 
@@ -232,6 +256,8 @@ export function createPlaylistsRouter(deps: {
       try {
         const result = await deps.playlistChain.generatePlaylist({
           seedRatingKey,
+          seedRatingKeys,
+          seedMode,
           limit,
           name,
           ...controls,
@@ -254,6 +280,8 @@ export function createPlaylistsRouter(deps: {
     try {
       const result = await deps.playlistChain.generatePlaylist({
         seedRatingKey,
+        seedRatingKeys,
+        seedMode,
         limit,
         name,
         ...controls,

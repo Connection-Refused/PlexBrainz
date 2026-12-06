@@ -886,4 +886,154 @@ describe('Sequential ListenBrainz Chaining Algorithm', () => {
       database.close();
     }
   });
+
+  it('blends multiple seeds by interleaving hops with shared deduplication and dead-end resilience', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+      trackRepo.syncLibrarySnapshot([
+        makeTrack('1', 'Artist A1', 'Seed A', 'Album A', '30000000-0000-0000-0000-000000000001'),
+        makeTrack('2', 'Artist B1', 'Seed B', 'Album B', '30000000-0000-0000-0000-000000000002'),
+        makeTrack('3', 'Artist A2', 'Hop A1', 'Album A2', '30000000-0000-0000-0000-000000000003'),
+        makeTrack('4', 'Artist B2', 'Hop B1', 'Album B2', '30000000-0000-0000-0000-000000000004'),
+        makeTrack('5', 'Artist A3', 'Hop A2', 'Album A3', '30000000-0000-0000-0000-000000000005'),
+      ]);
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes('similar-recordings')) {
+          const body = parseJsonBody<Array<{ recording_mbids?: string[] }>>(init);
+          const seedMbid = body[0]?.recording_mbids?.[0] ?? '';
+          if (seedMbid === '30000000-0000-0000-0000-000000000001') {
+            return jsonResponse([
+              // Seed B is already in playlist, should be skipped via shared dedup
+              { recording_mbid: '30000000-0000-0000-0000-000000000002', recording_name: 'Seed B', artist_credit_name: 'Artist B1', score: 990 },
+              { recording_mbid: '30000000-0000-0000-0000-000000000003', recording_name: 'Hop A1', artist_credit_name: 'Artist A2', score: 900 },
+            ]);
+          }
+          if (seedMbid === '30000000-0000-0000-0000-000000000002') {
+            return jsonResponse([
+              // Hop A1 was just added by Seed A stream, should be skipped via shared dedup
+              { recording_mbid: '30000000-0000-0000-0000-000000000003', recording_name: 'Hop A1', artist_credit_name: 'Artist A2', score: 950 },
+              { recording_mbid: '30000000-0000-0000-0000-000000000004', recording_name: 'Hop B1', artist_credit_name: 'Artist B2', score: 850 },
+            ]);
+          }
+          if (seedMbid === '30000000-0000-0000-0000-000000000003') {
+            return jsonResponse([
+              { recording_mbid: '30000000-0000-0000-0000-000000000005', recording_name: 'Hop A2', artist_credit_name: 'Artist A3', score: 880 },
+            ]);
+          }
+        }
+        // Hop B1 has no similar tracks -> Seed B stream hits dead end, Seed A stream should continue
+        return jsonResponse([]);
+      };
+
+      const chainService = new PlaylistChainService(
+        trackRepo,
+        playlistRepo,
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        { requestDelayMs: 0, artistCooldown: 2, discoveryBias: 0 },
+      );
+
+      const res = await chainService.generatePlaylist({
+        seedRatingKeys: ['1', '2'],
+        seedMode: 'blend',
+        limit: 5,
+      });
+
+      assert.equal(res.stopReason, 'limit_reached');
+      assert.equal(res.playlist.seedRatingKey, '1');
+      assert.deepEqual(res.playlist.seedRatingKeys, ['1', '2']);
+      assert.equal(res.playlist.seedMode, 'blend');
+      assert.deepEqual(
+        res.playlist.tracks.map((t) => t.ratingKey),
+        ['1', '2', '3', '4', '5'],
+      );
+      assert.equal(res.playlist.tracks[2]?.sourceSeedRatingKey, '1');
+      assert.equal(res.playlist.tracks[3]?.sourceSeedRatingKey, '2');
+      assert.equal(res.playlist.tracks[4]?.sourceSeedRatingKey, '3');
+    } finally {
+      database.close();
+    }
+  });
+
+  it('bridges from Seed A toward Seed B neighborhood and lands on Seed B', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+      trackRepo.syncLibrarySnapshot([
+        {
+          ...makeTrack('1', 'Artist A', 'Start Track', 'Album A', '40000000-0000-0000-0000-000000000001'),
+          genres: ['Electronic'],
+          year: 2010,
+        },
+        {
+          ...makeTrack('2', 'Artist X', 'Unrelated Detour', 'Album X', '40000000-0000-0000-0000-000000000002'),
+          genres: ['Country'],
+          year: 1990,
+        },
+        {
+          ...makeTrack('3', 'Artist Bridge', 'Bridge Track', 'Album Br', '40000000-0000-0000-0000-000000000003'),
+          genres: ['Synthwave'],
+          moods: ['Nocturnal'],
+          year: 2018,
+        },
+        {
+          ...makeTrack('4', 'Artist B', 'Destination Track', 'Album B', '40000000-0000-0000-0000-000000000004'),
+          genres: ['Synthwave'],
+          moods: ['Nocturnal'],
+          year: 2019,
+        },
+      ]);
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes('similar-recordings')) {
+          const body = parseJsonBody<Array<{ recording_mbids?: string[] }>>(init);
+          const seedMbid = body[0]?.recording_mbids?.[0] ?? '';
+          if (seedMbid === '40000000-0000-0000-0000-000000000001') {
+            // Unrelated Detour has higher raw score, but Bridge Track overlaps Seed B's neighborhood
+            return jsonResponse([
+              { recording_mbid: '40000000-0000-0000-0000-000000000002', recording_name: 'Unrelated Detour', artist_credit_name: 'Artist X', score: 900 },
+              { recording_mbid: '40000000-0000-0000-0000-000000000003', recording_name: 'Bridge Track', artist_credit_name: 'Artist Bridge', score: 800 },
+            ]);
+          }
+          if (seedMbid === '40000000-0000-0000-0000-000000000004') {
+            // Seed B's similar recordings include Bridge Track
+            return jsonResponse([
+              { recording_mbid: '40000000-0000-0000-0000-000000000003', recording_name: 'Bridge Track', artist_credit_name: 'Artist Bridge', score: 950 },
+            ]);
+          }
+        }
+        return jsonResponse([]);
+      };
+
+      const chainService = new PlaylistChainService(
+        trackRepo,
+        playlistRepo,
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        { requestDelayMs: 0, artistCooldown: 0, discoveryBias: 0 },
+      );
+
+      const res = await chainService.generatePlaylist({
+        seedRatingKeys: ['1', '4'],
+        seedMode: 'bridge',
+        limit: 3,
+      });
+
+      assert.equal(res.stopReason, 'limit_reached');
+      assert.equal(res.playlist.seedMode, 'bridge');
+      assert.deepEqual(res.playlist.seedRatingKeys, ['1', '4']);
+      assert.deepEqual(
+        res.playlist.tracks.map((t) => t.ratingKey),
+        ['1', '3', '4'],
+      );
+      assert.equal(res.playlist.tracks[1]?.sourceSeedRatingKey, '1');
+      assert.equal(res.playlist.tracks[2]?.sourceSeedRatingKey, null);
+    } finally {
+      database.close();
+    }
+  });
 });
