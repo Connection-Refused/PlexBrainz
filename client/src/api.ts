@@ -15,6 +15,8 @@ import type {
   PlexMusicSection,
   PlexTestResult,
   PublicSettings,
+  SwapTrackRequest,
+  SwapTrackResult,
   SyncRunRecord,
   UpdateSettingsPayload,
 } from '../../shared/types';
@@ -195,6 +197,19 @@ export async function removeTrackFromPlaylistApi(
   });
   const data = await parseJsonResponse<{ playlist: PlaylistDetail }>(res);
   return data.playlist;
+}
+
+export async function swapPlaylistTrackApi(
+  playlistId: number,
+  trackId: number,
+  controls?: SwapTrackRequest,
+): Promise<SwapTrackResult> {
+  const res = await fetch(`/api/playlists/${playlistId}/tracks/${trackId}/swap`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(controls ?? {}),
+  });
+  return parseJsonResponse<SwapTrackResult>(res);
 }
 
 export async function reorderPlaylistTracksApi(

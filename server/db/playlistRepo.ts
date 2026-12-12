@@ -468,6 +468,68 @@ export class PlaylistRepo {
     return this.getPlaylist(playlistId);
   }
 
+  replaceTrack(
+    playlistId: number,
+    trackId: number,
+    track: AppendPlaylistTrackInput,
+    markModified = true,
+  ): PlaylistDetail | null {
+    const now = new Date().toISOString();
+    const updated = this.database.transaction(() => {
+      const res = this.database.db
+        .prepare(
+          `UPDATE playlist_tracks
+           SET rating_key = ?,
+               title = ?,
+               artist = ?,
+               album = ?,
+               duration_ms = ?,
+               thumb = ?,
+               match_score = ?,
+               source_seed_rating_key = ?,
+               candidate_rank = ?
+           WHERE playlist_id = ? AND id = ?`,
+        )
+        .run(
+          track.ratingKey,
+          track.title,
+          track.artist,
+          track.album,
+          track.durationMs,
+          track.thumb,
+          track.matchScore,
+          track.sourceSeedRatingKey,
+          track.candidateRank,
+          playlistId,
+          trackId,
+        );
+
+      if (Number(res.changes) === 0) {
+        return false;
+      }
+
+      if (markModified) {
+        this.database.db
+          .prepare(
+            `UPDATE playlists
+             SET updated_at = ?,
+                 status = CASE WHEN status = 'synced' THEN 'modified' ELSE status END
+             WHERE id = ?`,
+          )
+          .run(now, playlistId);
+      } else {
+        this.database.db
+          .prepare('UPDATE playlists SET updated_at = ? WHERE id = ?')
+          .run(now, playlistId);
+      }
+
+      return true;
+    });
+
+    if (!updated) return null;
+    return this.getPlaylist(playlistId);
+  }
+
   reorderTracks(playlistId: number, orderedTrackIds: number[]): PlaylistDetail | null {
     const existing = this.getPlaylist(playlistId);
     if (!existing) return null;

@@ -82,6 +82,8 @@ export interface ChainControlOptions {
   discoveryBias?: number;
   /** Number of similar candidates requested from ListenBrainz per hop (20-200) */
   similarLimit?: number;
+  /** Number of prior tracks to step back through on a dead end (0 disables backtracking) */
+  backtrackDepth?: number;
   /** Optional metadata filters applied to candidate tracks */
   filters?: ChainFilters;
 }
@@ -180,6 +182,14 @@ export interface ContinueChainRequest extends ChainControlOptions {
   targetLimit?: number;
   seedRatingKey?: string;
   fallbackToEarlierTracks?: boolean;
+}
+
+export type SwapTrackRequest = ChainControlOptions;
+
+export interface SwapTrackResult {
+  playlist: PlaylistDetail;
+  previousTrack: PlaylistTrack;
+  swappedTrack: PlaylistTrack;
 }
 
 export interface PlexTestResult {

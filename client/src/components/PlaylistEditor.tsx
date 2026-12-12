@@ -21,6 +21,7 @@ import {
   DownloadCloudIcon,
   PlusIcon,
   SparkChainIcon,
+  SwapIcon,
   TrashIcon,
   UploadCloudIcon,
 } from './Icons';
@@ -35,6 +36,7 @@ interface PlaylistEditorProps {
   defaultControls: PublicSettings | null;
   onRename: (name: string) => Promise<void>;
   onMoveTrack: (index: number, direction: -1 | 1) => Promise<void>;
+  onSwapTrack: (trackId: number) => Promise<void>;
   onRemoveTrack: (trackId: number) => Promise<void>;
   onAddTrack: (ratingKey: string) => Promise<void>;
   onContinueChain: (params: ContinueChainRequest) => void;
@@ -67,6 +69,7 @@ export function PlaylistEditor({
   defaultControls,
   onRename,
   onMoveTrack,
+  onSwapTrack,
   onRemoveTrack,
   onAddTrack,
   onContinueChain,
@@ -77,6 +80,7 @@ export function PlaylistEditor({
   const [nameInput, setNameInput] = useState(playlist.name);
   const [nameError, setNameError] = useState<string | null>(null);
   const [savingName, setSavingName] = useState(false);
+  const [swappingTrackId, setSwappingTrackId] = useState<number | null>(null);
 
   const [showAddPanel, setShowAddPanel] = useState(false);
   const [addQuery, setAddQuery] = useState('');
@@ -172,6 +176,15 @@ export function PlaylistEditor({
       setNameError(err instanceof Error ? err.message : 'Rename failed');
     } finally {
       setSavingName(false);
+    }
+  };
+
+  const handleSwapClick = async (trackId: number) => {
+    setSwappingTrackId(trackId);
+    try {
+      await onSwapTrack(trackId);
+    } finally {
+      setSwappingTrackId((current) => (current === trackId ? null : current));
     }
   };
 
@@ -622,6 +635,21 @@ export function PlaylistEditor({
                     </td>
                     <td data-label="Actions">
                       <div className="row-actions">
+                        {track.sourceSeedRatingKey !== null && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-icon"
+                            disabled={building || swappingTrackId === track.id}
+                            title="Swap with next-best ListenBrainz candidate"
+                            aria-label={`Swap ${track.title} with next ListenBrainz match`}
+                            onClick={() => void handleSwapClick(track.id)}
+                          >
+                            <SwapIcon
+                              size={15}
+                              className={swappingTrackId === track.id ? 'spin' : undefined}
+                            />
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn btn-ghost btn-icon"

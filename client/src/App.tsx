@@ -30,6 +30,7 @@ import {
   renamePlaylistApi,
   reorderPlaylistTracksApi,
   saveSettings,
+  swapPlaylistTrackApi,
   syncLibraryNow,
   syncPlaylistToPlexApi,
 } from './api';
@@ -364,6 +365,19 @@ export function App() {
     }
   };
 
+  const handleSwapTrack = async (trackId: number) => {
+    if (!activePlaylist) return;
+    try {
+      const result = await swapPlaylistTrackApi(activePlaylist.id, trackId);
+      await refreshSidebarLists(result.playlist);
+      announceSuccess(
+        `Swapped "${result.previousTrack.title}" for "${result.swappedTrack.title}" by ${result.swappedTrack.artist}.`,
+      );
+    } catch (err) {
+      announceError(err instanceof Error ? err.message : 'Failed to swap track.');
+    }
+  };
+
   const handleAddTrack = async (ratingKey: string) => {
     if (!activePlaylist) return;
     try {
@@ -542,6 +556,7 @@ export function App() {
               defaultControls={settings}
               onRename={handleRenamePlaylist}
               onMoveTrack={handleMoveTrack}
+              onSwapTrack={handleSwapTrack}
               onRemoveTrack={handleRemoveTrack}
               onAddTrack={handleAddTrack}
               onContinueChain={(params) => void handleContinueChain(params)}

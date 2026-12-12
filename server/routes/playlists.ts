@@ -62,6 +62,14 @@ function parseChainControls(body: Partial<ChainControlOptions>): ChainControlOpt
     controls.similarLimit = n;
   }
 
+  if (body.backtrackDepth !== undefined) {
+    const n = Number(body.backtrackDepth);
+    if (!Number.isInteger(n) || n < 0 || n > 20) {
+      throw new Error('backtrackDepth must be an integer between 0 and 20.');
+    }
+    controls.backtrackDepth = n;
+  }
+
   if (body.filters !== undefined && body.filters !== null) {
     if (typeof body.filters !== 'object' || Array.isArray(body.filters)) {
       throw new Error('filters must be an object.');
@@ -527,6 +535,50 @@ export function createPlaylistsRouter(deps: {
       return;
     }
     res.json({ playlist: updated });
+  });
+
+  router.post('/:id/tracks/:trackId/swap', async (req, res) => {
+    const id = parseIdParam(req.params.id);
+    const trackId = parseIdParam(req.params.trackId);
+    if (!id || !trackId) {
+      res.status(400).json({ error: 'Invalid playlist or track ID.' });
+      return;
+    }
+
+    let controls: ChainControlOptions;
+    try {
+      controls = parseChainControls((req.body ?? {}) as Partial<ChainControlOptions>);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    try {
+      const result = await deps.playlistChain.swapTrack({
+        playlistId: id,
+        trackId,
+        ...controls,
+        signal: abortController.signal,
+      });
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const status = message.includes('not found')
+        ? 404
+        : message.includes('No alternative unused candidates')
+          ? 409
+          : message.includes('cannot be swapped') || message.includes('must be')
+            ? 400
+            : 502;
+      res.status(status).json({ error: message });
+    }
   });
 
   router.put('/:id/reorder', (req, res) => {
