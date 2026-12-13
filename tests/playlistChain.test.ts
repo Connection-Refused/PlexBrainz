@@ -1036,4 +1036,151 @@ describe('Sequential ListenBrainz Chaining Algorithm', () => {
       database.close();
     }
   });
+
+  it('auto-backtracks on dead ends up to configured backtrackDepth during generation', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+      trackRepo.syncLibrarySnapshot([
+        { ...makeTrack('1', 'Artist A', 'Seed One', 'Album 1', '50000000-0000-0000-0000-000000000001'), year: 1960 },
+        { ...makeTrack('2', 'Artist B', 'Dead Branch', 'Album 2', '50000000-0000-0000-0000-000000000002'), year: 1980 },
+        { ...makeTrack('3', 'Artist C', 'Leaf Dead End', 'Album 3', '50000000-0000-0000-0000-000000000003'), year: 2000 },
+        { ...makeTrack('4', 'Artist D', 'Backtrack Branch', 'Album 4', '50000000-0000-0000-0000-000000000004'), year: 2020 },
+      ]);
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes('similar-recordings')) {
+          const body = parseJsonBody<Array<{ recording_mbids?: string[] }>>(init);
+          const seedMbid = body[0]?.recording_mbids?.[0] ?? '';
+          if (seedMbid === '50000000-0000-0000-0000-000000000001') {
+            return jsonResponse([
+              { recording_mbid: '50000000-0000-0000-0000-000000000002', recording_name: 'Dead Branch', artist_credit_name: 'Artist B', score: 900 },
+              { recording_mbid: '50000000-0000-0000-0000-000000000004', recording_name: 'Backtrack Branch', artist_credit_name: 'Artist D', score: 800 },
+            ]);
+          }
+          if (seedMbid === '50000000-0000-0000-0000-000000000002') {
+            return jsonResponse([
+              { recording_mbid: '50000000-0000-0000-0000-000000000003', recording_name: 'Leaf Dead End', artist_credit_name: 'Artist C', score: 850 },
+            ]);
+          }
+        }
+        return jsonResponse([]);
+      };
+
+      const chainService = new PlaylistChainService(
+        trackRepo,
+        playlistRepo,
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        { requestDelayMs: 0, artistCooldown: 0, discoveryBias: 0 },
+      );
+
+      // Depth 1 from track 3 only steps back to track 2 (which has no unused matches), so it stops
+      const shallow = await chainService.generatePlaylist({
+        seedRatingKey: '1',
+        limit: 4,
+        backtrackDepth: 1,
+      });
+      assert.equal(shallow.stopReason, 'dead_end');
+      assert.deepEqual(
+        shallow.playlist.tracks.map((t) => t.ratingKey),
+        ['1', '2', '3'],
+      );
+
+      // Depth 2 steps back from track 3 -> track 2 -> track 1 and picks track 4
+      const deep = await chainService.generatePlaylist({
+        seedRatingKey: '1',
+        limit: 4,
+        backtrackDepth: 2,
+      });
+      assert.equal(deep.stopReason, 'limit_reached');
+      assert.deepEqual(
+        deep.playlist.tracks.map((t) => t.ratingKey),
+        ['1', '2', '3', '4'],
+      );
+      assert.equal(deep.playlist.tracks[3]?.sourceSeedRatingKey, '1');
+    } finally {
+      database.close();
+    }
+  });
+
+  it('swaps a chained track for the next-best unused ListenBrainz candidate from the same source seed', async () => {
+    const database = new AppDatabase(':memory:');
+    try {
+      const trackRepo = new TrackRepo(database);
+      const playlistRepo = new PlaylistRepo(database);
+      trackRepo.syncLibrarySnapshot([
+        { ...makeTrack('1', 'Artist A', 'Seed Track', 'Album 1', '60000000-0000-0000-0000-000000000001'), year: 1960 },
+        { ...makeTrack('2', 'Artist B', 'Candidate One', 'Album 2', '60000000-0000-0000-0000-000000000002'), year: 1980 },
+        { ...makeTrack('3', 'Artist C', 'Candidate Two', 'Album 3', '60000000-0000-0000-0000-000000000003'), year: 2000 },
+        { ...makeTrack('4', 'Artist D', 'Candidate Three', 'Album 4', '60000000-0000-0000-0000-000000000004'), year: 2020 },
+      ]);
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes('similar-recordings')) {
+          const body = parseJsonBody<Array<{ recording_mbids?: string[] }>>(init);
+          const seedMbid = body[0]?.recording_mbids?.[0] ?? '';
+          if (seedMbid === '60000000-0000-0000-0000-000000000001') {
+            return jsonResponse([
+              { recording_mbid: '60000000-0000-0000-0000-000000000002', recording_name: 'Candidate One', artist_credit_name: 'Artist B', score: 900 },
+              { recording_mbid: '60000000-0000-0000-0000-000000000003', recording_name: 'Candidate Two', artist_credit_name: 'Artist C', score: 800 },
+              { recording_mbid: '60000000-0000-0000-0000-000000000004', recording_name: 'Candidate Three', artist_credit_name: 'Artist D', score: 700 },
+            ]);
+          }
+        }
+        return jsonResponse([]);
+      };
+
+      const chainService = new PlaylistChainService(
+        trackRepo,
+        playlistRepo,
+        new ListenBrainzClient({ fetchFn: mockFetch, retryBaseDelayMs: 0 }),
+        { requestDelayMs: 0, artistCooldown: 0, discoveryBias: 0 },
+      );
+
+      const generated = await chainService.generatePlaylist({
+        seedRatingKey: '1',
+        limit: 2,
+      });
+      const seedTrack = generated.playlist.tracks[0]!;
+      const secondTrack = generated.playlist.tracks[1]!;
+      assert.equal(secondTrack.ratingKey, '2');
+      assert.equal(secondTrack.candidateRank, 1);
+
+      // Seed track cannot be swapped
+      await assert.rejects(
+        () => chainService.swapTrack({ playlistId: generated.playlist.id, trackId: seedTrack.id }),
+        /does not have a source seed/,
+      );
+
+      // First swap replaces Candidate One (rank 1) with Candidate Two (rank 2)
+      const swap1 = await chainService.swapTrack({
+        playlistId: generated.playlist.id,
+        trackId: secondTrack.id,
+      });
+      assert.equal(swap1.previousTrack.ratingKey, '2');
+      assert.equal(swap1.swappedTrack.ratingKey, '3');
+      assert.equal(swap1.swappedTrack.candidateRank, 2);
+      assert.equal(swap1.swappedTrack.sourceSeedRatingKey, '1');
+      assert.equal(swap1.swappedTrack.position, 1);
+
+      // Second swap replaces Candidate Two (rank 2) with Candidate Three (rank 3)
+      const swap2 = await chainService.swapTrack({
+        playlistId: generated.playlist.id,
+        trackId: swap1.swappedTrack.id,
+      });
+      assert.equal(swap2.swappedTrack.ratingKey, '4');
+      assert.equal(swap2.swappedTrack.candidateRank, 3);
+
+      // Third swap has no more unused candidates
+      await assert.rejects(
+        () => chainService.swapTrack({ playlistId: generated.playlist.id, trackId: swap2.swappedTrack.id }),
+        /No alternative unused candidates/,
+      );
+    } finally {
+      database.close();
+    }
+  });
 });

@@ -9,6 +9,8 @@ export interface EnvDefaults {
   plexToken: string;
   plexSectionIds: string[];
   syncIntervalMinutes: number;
+  lidarrUrl?: string;
+  lidarrApiKey?: string;
 }
 
 export function parseSectionIds(raw: string | undefined): string[] {
@@ -40,6 +42,8 @@ export function loadEnvDefaults(env: NodeJS.ProcessEnv = process.env): EnvDefaul
     plexToken: (env.PLEX_TOKEN ?? '').trim(),
     plexSectionIds: parseSectionIds(env.PLEX_SECTION_IDS),
     syncIntervalMinutes: parseSyncInterval(env.SYNC_INTERVAL_MINUTES, 60),
+    lidarrUrl: normalizePlexUrl(env.LIDARR_URL ?? ''),
+    lidarrApiKey: (env.LIDARR_API_KEY ?? '').trim(),
   };
 }
 
@@ -73,5 +77,10 @@ export function toPublicSettings(settings: AppSettings): PublicSettings {
     defaultArtistCooldown: settings.defaultArtistCooldown,
     defaultDiscoveryBias: settings.defaultDiscoveryBias,
     defaultSimilarLimit: settings.defaultSimilarLimit,
+    lidarrUrl: settings.lidarrUrl,
+    hasLidarrApiKey: settings.lidarrApiKey.length > 0,
+    lidarrQualityProfileId: settings.lidarrQualityProfileId,
+    lidarrMetadataProfileId: settings.lidarrMetadataProfileId,
+    lidarrRootFolderPath: settings.lidarrRootFolderPath,
   };
 }

@@ -16,6 +16,7 @@ import type {
   PlaylistStatus,
   PlaylistTrack,
   SeedChainMode,
+  SwapTrackResult,
 } from '../../shared/types.js';
 
 export interface PlaylistChainOptions {
@@ -29,11 +30,14 @@ export interface PlaylistChainOptions {
   artistCooldown?: number;
   /** Variety tuning from 0 (strict top match) to 1 (adventurous deep cuts) */
   discoveryBias?: number;
+  /** Number of prior tracks to step back through on a dead end (0 disables backtracking) */
+  backtrackDepth?: number;
   /** Dynamic defaults provider (e.g. from SettingsRepo) */
   getDefaultControls?: () => {
     artistCooldown?: number;
     discoveryBias?: number;
     similarLimit?: number;
+    backtrackDepth?: number;
   };
   /** Optional RNG override for deterministic testing */
   randomFn?: () => number;
@@ -46,6 +50,7 @@ export interface GeneratePlaylistParams extends ChainControlOptions {
   seedMode?: 'blend' | 'bridge';
   limit: number;
   name?: string;
+  existingPlaylistId?: number;
   onEvent?: (event: ChainStepEvent) => void;
   signal?: AbortSignal;
 }
@@ -83,6 +88,7 @@ interface ResolvedChainConfig {
   artistCooldown: number;
   discoveryBias: number;
   similarLimit: number;
+  backtrackDepth: number;
   filters: NormalizedChainFilters;
 }
 
@@ -191,6 +197,7 @@ export class PlaylistChainService {
   private readonly maxLimit: number;
   private readonly explicitArtistCooldown?: number;
   private readonly explicitDiscoveryBias?: number;
+  private readonly explicitBacktrackDepth?: number;
   private readonly getDefaultControls?: PlaylistChainOptions['getDefaultControls'];
   private readonly randomFn: () => number;
   private readonly logger?: LogBuffer;
@@ -206,6 +213,7 @@ export class PlaylistChainService {
     this.maxLimit = options.maxLimit ?? 200;
     this.explicitArtistCooldown = options.artistCooldown;
     this.explicitDiscoveryBias = options.discoveryBias;
+    this.explicitBacktrackDepth = options.backtrackDepth;
     this.getDefaultControls = options.getDefaultControls;
     this.randomFn = options.randomFn ?? Math.random;
     this.logger = options.logger;
@@ -244,10 +252,21 @@ export class PlaylistChainService {
       throw new Error('similarLimit must be an integer between 1 and 200.');
     }
 
+    const rawBacktrackDepth =
+      overrides.backtrackDepth ??
+      this.explicitBacktrackDepth ??
+      defaults?.backtrackDepth ??
+      0;
+    const backtrackDepth = Math.floor(Number(rawBacktrackDepth));
+    if (!Number.isFinite(backtrackDepth) || backtrackDepth < 0 || backtrackDepth > 20) {
+      throw new Error('backtrackDepth must be an integer between 0 and 20.');
+    }
+
     return {
       artistCooldown,
       discoveryBias,
       similarLimit,
+      backtrackDepth,
       filters: normalizeFilters(overrides.filters),
     };
   }
@@ -315,6 +334,7 @@ export class PlaylistChainService {
     usedArtistCounts: ReadonlyMap<string, number>,
     config: ResolvedChainConfig,
     bridge?: BridgeScoringState,
+    minRank = 0,
   ): {
     freshMatch: { track: LibraryTrack; score: number; rank: number } | null;
     cooldownFallback: { track: LibraryTrack; score: number; rank: number } | null;
@@ -322,6 +342,13 @@ export class PlaylistChainService {
     skippedMissing: number;
     skippedDuplicate: number;
     skippedFiltered: number;
+    missingCandidates: Array<{
+      canonicalKey: string;
+      recordingMbid: string | null;
+      artist: string;
+      title: string;
+      score: number | null;
+    }>;
   } {
     const basePoolSize = config.discoveryBias > 0 ? 1 + Math.round(config.discoveryBias * 7) : 1;
     const poolSize = bridge ? Math.max(15, basePoolSize) : basePoolSize;
@@ -331,8 +358,18 @@ export class PlaylistChainService {
     let skippedMissing = 0;
     let skippedDuplicate = 0;
     let skippedFiltered = 0;
+    const missingCandidates: Array<{
+      canonicalKey: string;
+      recordingMbid: string | null;
+      artist: string;
+      title: string;
+      score: number | null;
+    }> = [];
 
     for (let i = 0; i < similar.length; i += 1) {
+      if (minRank > 0 && i + 1 <= minRank) {
+        continue;
+      }
       const candidate = similar[i]!;
       checked += 1;
 
@@ -356,6 +393,15 @@ export class PlaylistChainService {
           skippedDuplicate += 1;
         } else {
           skippedMissing += 1;
+          if (candidate.artist.trim() && candidate.name.trim()) {
+            missingCandidates.push({
+              canonicalKey: candidateCanonical,
+              recordingMbid: candidate.mbid ? candidate.mbid.toLowerCase() : null,
+              artist: candidate.artist.trim(),
+              title: candidate.name.trim(),
+              score: Number.isFinite(candidate.match) ? candidate.match : null,
+            });
+          }
         }
         continue;
       }
@@ -410,6 +456,7 @@ export class PlaylistChainService {
       skippedMissing,
       skippedDuplicate,
       skippedFiltered,
+      missingCandidates,
     };
   }
 
@@ -837,16 +884,26 @@ export class PlaylistChainService {
             : `${primarySeed.title} + ${seedTracks.length - 1} more Blend`
           : `${primarySeed.title} — ${primarySeed.artist} Radio`);
 
-    const created = this.playlistRepo.createPlaylist({
-      name: playlistName,
-      seedRatingKey: primarySeed.ratingKey,
-      seedRatingKeys: seedTracks.map((t) => t.ratingKey),
-      seedMode,
-      targetLimit,
-      status: 'building',
-    });
-
-    const playlistId = created.id;
+    let playlistId: number;
+    let hadPlexSync = false;
+    if (params.existingPlaylistId !== undefined) {
+      const reset = this.playlistRepo.resetPlaylistForRegeneration(params.existingPlaylistId);
+      if (!reset) {
+        throw new Error(`Playlist #${params.existingPlaylistId} not found.`);
+      }
+      playlistId = reset.id;
+      hadPlexSync = Boolean(reset.plexPlaylistId);
+    } else {
+      const created = this.playlistRepo.createPlaylist({
+        name: playlistName,
+        seedRatingKey: primarySeed.ratingKey,
+        seedRatingKeys: seedTracks.map((t) => t.ratingKey),
+        seedMode,
+        targetLimit,
+        status: 'building',
+      });
+      playlistId = created.id;
+    }
 
     const usedRatingKeys = new Set<string>();
     const usedCanonicalKeys = new Set<string>();
@@ -921,8 +978,24 @@ export class PlaylistChainService {
 
     const seedCursors =
       seedMode === 'blend'
-        ? seedTracks.map((s) => ({ anchor: s, current: s, exhausted: false }))
-        : [{ anchor: primarySeed, current: primarySeed, exhausted: false }];
+        ? seedTracks.map((s) => ({
+            anchor: s,
+            current: s,
+            exhausted: false,
+            history: [s],
+            exhaustedSeeds: new Set<string>(),
+            consecutiveBacktracks: 0,
+          }))
+        : [
+            {
+              anchor: primarySeed,
+              current: primarySeed,
+              exhausted: false,
+              history: [primarySeed],
+              exhaustedSeeds: new Set<string>(),
+              consecutiveBacktracks: 0,
+            },
+          ];
 
     return this.runChainLoop({
       playlistId,
@@ -935,9 +1008,10 @@ export class PlaylistChainService {
       recentArtists,
       usedArtistCounts,
       config,
+      effectiveBacktrackDepth: config.backtrackDepth,
       bridgeContext,
       bridgeTargetSeed: targetBridgeSeed ?? undefined,
-      completionStatus: () => 'draft',
+      completionStatus: () => (hadPlexSync ? 'modified' : 'draft'),
       onEvent: params.onEvent,
       signal: params.signal,
     });
@@ -1038,6 +1112,18 @@ export class PlaylistChainService {
           .map((t) => this.toLibraryTrack(t))
       : undefined;
 
+    const effectiveBacktrackDepth =
+      params.backtrackDepth !== undefined
+        ? config.backtrackDepth
+        : params.fallbackToEarlierTracks
+          ? playlist.tracks.length
+          : config.backtrackDepth;
+
+    const history = playlist.tracks.map((t) => this.toLibraryTrack(t));
+    if (!history.some((t) => t.ratingKey === initialSeed.ratingKey)) {
+      history.push(initialSeed);
+    }
+
     const previousStatus = playlist.status;
     this.playlistRepo.updatePlaylist(playlist.id, {
       status: 'building',
@@ -1065,7 +1151,16 @@ export class PlaylistChainService {
 
     return this.runChainLoop({
       playlistId: playlist.id,
-      seedCursors: [{ anchor: anchorSeed, current: initialSeed, exhausted: false }],
+      seedCursors: [
+        {
+          anchor: anchorSeed,
+          current: initialSeed,
+          exhausted: false,
+          history,
+          exhaustedSeeds: new Set<string>(),
+          consecutiveBacktracks: 0,
+        },
+      ],
       initialCount,
       loopTargetLimit: targetLimit,
       targetLimit,
@@ -1074,6 +1169,7 @@ export class PlaylistChainService {
       recentArtists,
       usedArtistCounts,
       config,
+      effectiveBacktrackDepth,
       fallbackSeeds,
       completionStatus: (addedCount) => {
         if (playlist.plexPlaylistId) {
@@ -1091,9 +1187,407 @@ export class PlaylistChainService {
     });
   }
 
+  private async findCandidateForSeed(params: {
+    currentSeed: LibraryTrack;
+    anchorSeed: LibraryTrack;
+    usedRatingKeys: Set<string>;
+    usedCanonicalKeys: Set<string>;
+    recentArtists: string[];
+    usedArtistCounts: ReadonlyMap<string, number>;
+    config: ResolvedChainConfig;
+    bridgeScoring?: BridgeScoringState;
+    minRank?: number;
+    hopLabel?: string;
+    signal?: AbortSignal;
+  }): Promise<{
+    currentSeed: LibraryTrack;
+    matchedNext: LibraryTrack | null;
+    matchedScore: number;
+    matchedRank: number;
+    matchSource: string;
+    hopChecked: number;
+    hopSkippedMissing: number;
+    hopSkippedDuplicate: number;
+    hopSkippedFiltered: number;
+    hopMissingCandidates: Array<{
+      canonicalKey: string;
+      recordingMbid: string | null;
+      artist: string;
+      title: string;
+      score: number | null;
+    }>;
+  }> {
+    let currentSeed = params.currentSeed;
+    const {
+      anchorSeed,
+      usedRatingKeys,
+      usedCanonicalKeys,
+      recentArtists,
+      usedArtistCounts,
+      config,
+      bridgeScoring,
+      minRank = 0,
+      hopLabel = 'Swap',
+      signal,
+    } = params;
+
+    const hadExistingMbid = Boolean(currentSeed.mbid);
+    let seedMbid = currentSeed.mbid;
+    if (!seedMbid) {
+      seedMbid = await this.listenBrainzClient.resolveRecordingMbid({
+        artist: currentSeed.artist,
+        track: currentSeed.title,
+        signal,
+      });
+      if (seedMbid) {
+        this.trackRepo.setMbid(currentSeed.ratingKey, seedMbid);
+        currentSeed = { ...currentSeed, mbid: seedMbid };
+        this.logger?.info(
+          'playlist-chain',
+          `Resolved MBID ${seedMbid} for "${currentSeed.title}" by ${currentSeed.artist}`,
+        );
+      }
+    }
+
+    let matchedNext: LibraryTrack | null = null;
+    let matchedScore = 0;
+    let matchedRank = 0;
+    let matchSource = 'ListenBrainz';
+    let hopChecked = 0;
+    let hopSkippedMissing = 0;
+    let hopSkippedDuplicate = 0;
+    let hopSkippedFiltered = 0;
+    const hopMissingCandidates: Array<{
+      canonicalKey: string;
+      recordingMbid: string | null;
+      artist: string;
+      title: string;
+      score: number | null;
+    }> = [];
+    let cooldownFallback: {
+      track: LibraryTrack;
+      score: number;
+      rank: number;
+      source: string;
+    } | null = null;
+
+    // Tier 1a: ListenBrainz session-based similar recordings
+    if (seedMbid) {
+      let similar = await this.listenBrainzClient.getSimilarTracks({
+        mbid: seedMbid,
+        limit: config.similarLimit,
+        signal,
+      });
+
+      if (similar.length === 0 && hadExistingMbid) {
+        this.logger?.info(
+          'playlist-chain',
+          `${hopLabel}: 0 similar tracks for stored MBID ${seedMbid}; trying ListenBrainz recording search for "${currentSeed.title}" by ${currentSeed.artist}...`,
+        );
+        const fallbackMbid = await this.listenBrainzClient.resolveRecordingMbid({
+          artist: currentSeed.artist,
+          track: currentSeed.title,
+          signal,
+        });
+        if (fallbackMbid && fallbackMbid !== seedMbid) {
+          const fallbackSimilar = await this.listenBrainzClient.getSimilarTracks({
+            mbid: fallbackMbid,
+            limit: config.similarLimit,
+            signal,
+          });
+          if (fallbackSimilar.length > 0) {
+            seedMbid = fallbackMbid;
+            this.trackRepo.setMbid(currentSeed.ratingKey, fallbackMbid);
+            currentSeed = { ...currentSeed, mbid: fallbackMbid };
+            similar = fallbackSimilar;
+            this.logger?.info(
+              'playlist-chain',
+              `Fallback MBID ${fallbackMbid} returned ${similar.length} similar tracks.`,
+            );
+          }
+        }
+      }
+
+      if (similar.length > 0) {
+        const res = this.matchSimilarRecordings(
+          similar,
+          usedRatingKeys,
+          usedCanonicalKeys,
+          recentArtists,
+          usedArtistCounts,
+          config,
+          bridgeScoring,
+          minRank,
+        );
+        hopChecked += res.checked;
+        hopSkippedMissing += res.skippedMissing;
+        hopSkippedDuplicate += res.skippedDuplicate;
+        hopSkippedFiltered += res.skippedFiltered;
+        hopMissingCandidates.push(...res.missingCandidates);
+
+        if (res.freshMatch) {
+          matchedNext = res.freshMatch.track;
+          matchedScore = res.freshMatch.score;
+          matchedRank = res.freshMatch.rank;
+          matchSource = 'ListenBrainz similar-recordings';
+        } else if (res.cooldownFallback) {
+          cooldownFallback = {
+            ...res.cooldownFallback,
+            source: 'ListenBrainz similar-recordings',
+          };
+        }
+      }
+    }
+
+    // Tier 1b: ListenBrainz MLHD historical similar recordings
+    if (!matchedNext && seedMbid) {
+      try {
+        const mlhdSimilar = await this.listenBrainzClient.getMlhdSimilarTracks({
+          mbid: seedMbid,
+          limit: config.similarLimit,
+          signal,
+        });
+        if (mlhdSimilar.length > 0) {
+          const res = this.matchSimilarRecordings(
+            mlhdSimilar,
+            usedRatingKeys,
+            usedCanonicalKeys,
+            recentArtists,
+            usedArtistCounts,
+            config,
+            bridgeScoring,
+            minRank,
+          );
+          hopChecked += res.checked;
+          hopSkippedMissing += res.skippedMissing;
+          hopSkippedDuplicate += res.skippedDuplicate;
+          hopSkippedFiltered += res.skippedFiltered;
+          hopMissingCandidates.push(...res.missingCandidates);
+
+          if (res.freshMatch) {
+            matchedNext = res.freshMatch.track;
+            matchedScore = res.freshMatch.score;
+            matchedRank = res.freshMatch.rank;
+            matchSource = 'ListenBrainz MLHD';
+          } else if (!cooldownFallback && res.cooldownFallback) {
+            cooldownFallback = { ...res.cooldownFallback, source: 'ListenBrainz MLHD' };
+          }
+        }
+      } catch {
+        // MLHD endpoint unavailable; continue to next tier
+      }
+    }
+
+    // Tier 2: ListenBrainz similar artists -> local tracks
+    if (!matchedNext) {
+      const artistTier = await this.trySimilarArtistsTier({
+        currentSeed,
+        anchorSeed,
+        usedRatingKeys,
+        usedCanonicalKeys,
+        recentArtists,
+        usedArtistCounts,
+        config,
+        bridge: bridgeScoring,
+        signal,
+      });
+      hopSkippedFiltered += artistTier.skippedFiltered;
+      if (artistTier.freshMatch) {
+        matchedNext = artistTier.freshMatch.track;
+        matchedScore = artistTier.freshMatch.score;
+        matchedRank = artistTier.freshMatch.rank;
+        matchSource = artistTier.freshMatch.source;
+      } else if (!cooldownFallback && artistTier.cooldownFallback) {
+        cooldownFallback = artistTier.cooldownFallback;
+      }
+    }
+
+    // Tier 3: Local Plex metadata similarity (genres, styles, moods, year)
+    if (!matchedNext) {
+      const localTier = this.tryLocalMetadataTier({
+        currentSeed,
+        anchorSeed,
+        usedRatingKeys,
+        usedCanonicalKeys,
+        recentArtists,
+        usedArtistCounts,
+        config,
+        bridge: bridgeScoring,
+      });
+      hopSkippedFiltered += localTier.skippedFiltered;
+      if (localTier.freshMatch) {
+        matchedNext = localTier.freshMatch.track;
+        matchedScore = localTier.freshMatch.score;
+        matchedRank = localTier.freshMatch.rank;
+        matchSource = localTier.freshMatch.source;
+      } else if (!cooldownFallback && localTier.cooldownFallback) {
+        cooldownFallback = localTier.cooldownFallback;
+      }
+    }
+
+    // Fallback: allow cooldown artist if no fresh artist was found across any tier
+    if (!matchedNext && cooldownFallback) {
+      matchedNext = cooldownFallback.track;
+      matchedScore = cooldownFallback.score;
+      matchedRank = cooldownFallback.rank;
+      matchSource = cooldownFallback.source;
+    }
+
+    return {
+      currentSeed,
+      matchedNext,
+      matchedScore,
+      matchedRank,
+      matchSource,
+      hopChecked,
+      hopSkippedMissing,
+      hopSkippedDuplicate,
+      hopSkippedFiltered,
+      hopMissingCandidates,
+    };
+  }
+
+  /**
+   * Replaces a chained track in-place using the next-best unused ListenBrainz candidate
+   * from its original source seed (skipping candidates at or above candidateRank).
+   */
+  async swapTrack(
+    params: {
+      playlistId: number;
+      trackId: number;
+      signal?: AbortSignal;
+    } & ChainControlOptions,
+  ): Promise<SwapTrackResult> {
+    const config = this.resolveRunConfig({
+      ...params,
+      discoveryBias: params.discoveryBias ?? 0,
+    });
+
+    const playlist = this.playlistRepo.getPlaylist(params.playlistId);
+    if (!playlist) {
+      throw new Error(`Playlist #${params.playlistId} not found.`);
+    }
+
+    const targetIndex = playlist.tracks.findIndex((t) => t.id === params.trackId);
+    if (targetIndex === -1) {
+      throw new Error(`Track #${params.trackId} was not found in playlist #${params.playlistId}.`);
+    }
+
+    const targetTrack = playlist.tracks[targetIndex]!;
+    if (!targetTrack.sourceSeedRatingKey) {
+      throw new Error(
+        `Track "${targetTrack.title}" does not have a source seed and cannot be swapped.`,
+      );
+    }
+
+    const sourceSeed = this.trackRepo.getByRatingKey(targetTrack.sourceSeedRatingKey);
+    if (!sourceSeed) {
+      throw new Error(
+        `Source seed track (${targetTrack.sourceSeedRatingKey}) was not found in the local Plex library.`,
+      );
+    }
+
+    const anchorSeed =
+      (playlist.seedRatingKey ? this.trackRepo.getByRatingKey(playlist.seedRatingKey) : null) ??
+      sourceSeed;
+
+    const usedRatingKeys = new Set<string>();
+    const usedCanonicalKeys = new Set<string>();
+    const usedArtistCounts = new Map<string, number>();
+
+    for (const track of playlist.tracks) {
+      usedRatingKeys.add(track.ratingKey);
+      usedCanonicalKeys.add(buildCanonicalTrackKey(track.artist, track.title));
+      if (track.id !== targetTrack.id) {
+        const normArtist = normalizeExact(track.artist);
+        if (normArtist) {
+          usedArtistCounts.set(normArtist, (usedArtistCounts.get(normArtist) ?? 0) + 1);
+        }
+      }
+    }
+
+    const recentArtists: string[] = [];
+    if (config.artistCooldown > 0) {
+      const start = Math.max(0, targetIndex - config.artistCooldown);
+      for (let i = start; i < targetIndex; i += 1) {
+        this.pushRecentArtist(recentArtists, playlist.tracks[i]!.artist, config.artistCooldown);
+      }
+      if (targetIndex + 1 < playlist.tracks.length) {
+        this.pushRecentArtist(
+          recentArtists,
+          playlist.tracks[targetIndex + 1]!.artist,
+          config.artistCooldown,
+        );
+      }
+    }
+
+    const candidate = await this.findCandidateForSeed({
+      currentSeed: sourceSeed,
+      anchorSeed,
+      usedRatingKeys,
+      usedCanonicalKeys,
+      recentArtists,
+      usedArtistCounts,
+      config,
+      minRank: targetTrack.candidateRank ?? 0,
+      hopLabel: `Swap "${targetTrack.title}"`,
+      signal: params.signal,
+    });
+
+    if (!candidate.matchedNext) {
+      throw new Error(
+        `No alternative unused candidates found for "${targetTrack.title}" from "${sourceSeed.title}".`,
+      );
+    }
+
+    const updatedPlaylist = this.playlistRepo.replaceTrack(
+      playlist.id,
+      targetTrack.id,
+      {
+        ratingKey: candidate.matchedNext.ratingKey,
+        title: candidate.matchedNext.title,
+        artist: candidate.matchedNext.artist,
+        album: candidate.matchedNext.album,
+        durationMs: candidate.matchedNext.durationMs,
+        thumb: candidate.matchedNext.thumb,
+        matchScore: candidate.matchedScore,
+        sourceSeedRatingKey: sourceSeed.ratingKey,
+        candidateRank: candidate.matchedRank,
+      },
+      true,
+    );
+
+    if (!updatedPlaylist) {
+      throw new Error(`Failed to update track #${targetTrack.id} in playlist #${playlist.id}.`);
+    }
+
+    const swappedTrack = updatedPlaylist.tracks.find((t) => t.id === targetTrack.id);
+    if (!swappedTrack) {
+      throw new Error(`Swapped track #${targetTrack.id} missing after update.`);
+    }
+
+    this.logger?.info(
+      'playlist-chain',
+      `Swapped "${targetTrack.title}" by ${targetTrack.artist} -> "${swappedTrack.title}" by ${swappedTrack.artist} via ${candidate.matchSource} (rank #${candidate.matchedRank}).`,
+    );
+
+    return {
+      playlist: updatedPlaylist,
+      previousTrack: targetTrack,
+      swappedTrack,
+    };
+  }
+
   private async runChainLoop(params: {
     playlistId: number;
-    seedCursors: Array<{ anchor: LibraryTrack; current: LibraryTrack; exhausted: boolean }>;
+    seedCursors: Array<{
+      anchor: LibraryTrack;
+      current: LibraryTrack;
+      exhausted: boolean;
+      history: LibraryTrack[];
+      exhaustedSeeds: Set<string>;
+      consecutiveBacktracks: number;
+    }>;
     initialCount: number;
     loopTargetLimit: number;
     targetLimit: number;
@@ -1102,6 +1596,7 @@ export class PlaylistChainService {
     recentArtists: string[];
     usedArtistCounts: Map<string, number>;
     config: ResolvedChainConfig;
+    effectiveBacktrackDepth: number;
     bridgeContext?: BridgeTargetContext;
     bridgeTargetSeed?: LibraryTrack;
     fallbackSeeds?: LibraryTrack[];
@@ -1117,6 +1612,7 @@ export class PlaylistChainService {
       recentArtists,
       usedArtistCounts,
       config,
+      effectiveBacktrackDepth,
       loopTargetLimit,
       targetLimit,
       bridgeContext,
@@ -1135,7 +1631,7 @@ export class PlaylistChainService {
     let stopReason: ChainStopReason = 'limit_reached';
 
     const pickActiveCursor = (): {
-      cursor: { anchor: LibraryTrack; current: LibraryTrack; exhausted: boolean };
+      cursor: (typeof seedCursors)[number];
       index: number;
     } | null => {
       for (let offset = 0; offset < seedCursors.length; offset += 1) {
@@ -1178,208 +1674,62 @@ export class PlaylistChainService {
             }
           : undefined;
 
-        const hadExistingMbid = Boolean(currentSeed.mbid);
-        let seedMbid = currentSeed.mbid;
-        if (!seedMbid) {
-          seedMbid = await this.listenBrainzClient.resolveRecordingMbid({
-            artist: currentSeed.artist,
-            track: currentSeed.title,
-            signal: params.signal,
-          });
-          if (seedMbid) {
-            this.trackRepo.setMbid(currentSeed.ratingKey, seedMbid);
-            currentSeed = { ...currentSeed, mbid: seedMbid };
-            this.logger?.info(
-              'playlist-chain',
-              `Resolved MBID ${seedMbid} for "${currentSeed.title}" by ${currentSeed.artist}`,
-            );
-          }
+        const hopResult = await this.findCandidateForSeed({
+          currentSeed,
+          anchorSeed,
+          usedRatingKeys,
+          usedCanonicalKeys,
+          recentArtists,
+          usedArtistCounts,
+          config,
+          bridgeScoring,
+          hopLabel: `Hop #${hopsPerformed}`,
+          signal: params.signal,
+        });
+
+        currentSeed = hopResult.currentSeed;
+        const {
+          matchedNext,
+          matchedScore,
+          matchedRank,
+          matchSource,
+          hopChecked,
+          hopSkippedMissing,
+          hopSkippedDuplicate,
+          hopSkippedFiltered,
+        } = hopResult;
+        totalCandidatesChecked += hopChecked;
+        totalSkippedMissing += hopSkippedMissing;
+        totalSkippedDuplicate += hopSkippedDuplicate;
+        totalSkippedFiltered += hopSkippedFiltered;
+        if (hopResult.hopMissingCandidates.length > 0) {
+          this.playlistRepo.recordMissingTracks(playlistId, hopResult.hopMissingCandidates);
         }
 
-        let matchedNext: LibraryTrack | null = null;
-        let matchedScore = 0;
-        let matchedRank = 0;
-        let matchSource = 'ListenBrainz';
-        let hopChecked = 0;
-        let hopSkippedMissing = 0;
-        let hopSkippedDuplicate = 0;
-        let hopSkippedFiltered = 0;
-        let cooldownFallback: {
-          track: LibraryTrack;
-          score: number;
-          rank: number;
-          source: string;
-        } | null = null;
+        if (!matchedNext) {
+          activeCursor.exhaustedSeeds.add(currentSeed.ratingKey);
 
-        // Tier 1a: ListenBrainz session-based similar recordings
-        if (seedMbid) {
-          let similar = await this.listenBrainzClient.getSimilarTracks({
-            mbid: seedMbid,
-            limit: config.similarLimit,
-            signal: params.signal,
-          });
-
-          if (similar.length === 0 && hadExistingMbid) {
-            this.logger?.info(
-              'playlist-chain',
-              `Hop #${hopsPerformed}: 0 similar tracks for stored MBID ${seedMbid}; trying ListenBrainz recording search for "${currentSeed.title}" by ${currentSeed.artist}...`,
-            );
-            const fallbackMbid = await this.listenBrainzClient.resolveRecordingMbid({
-              artist: currentSeed.artist,
-              track: currentSeed.title,
-              signal: params.signal,
-            });
-            if (fallbackMbid && fallbackMbid !== seedMbid) {
-              const fallbackSimilar = await this.listenBrainzClient.getSimilarTracks({
-                mbid: fallbackMbid,
-                limit: config.similarLimit,
-                signal: params.signal,
-              });
-              if (fallbackSimilar.length > 0) {
-                seedMbid = fallbackMbid;
-                this.trackRepo.setMbid(currentSeed.ratingKey, fallbackMbid);
-                currentSeed = { ...currentSeed, mbid: fallbackMbid };
-                similar = fallbackSimilar;
-                this.logger?.info(
-                  'playlist-chain',
-                  `Fallback MBID ${fallbackMbid} returned ${similar.length} similar tracks.`,
-                );
+          let backtrackedTo: LibraryTrack | null = null;
+          if (activeCursor.consecutiveBacktracks < effectiveBacktrackDepth) {
+            for (let i = activeCursor.history.length - 1; i >= 0; i -= 1) {
+              const candidateTrack = activeCursor.history[i]!;
+              if (!activeCursor.exhaustedSeeds.has(candidateTrack.ratingKey)) {
+                backtrackedTo = candidateTrack;
+                break;
               }
             }
           }
 
-          if (similar.length > 0) {
-            const res = this.matchSimilarRecordings(
-              similar,
-              usedRatingKeys,
-              usedCanonicalKeys,
-              recentArtists,
-              usedArtistCounts,
-              config,
-              bridgeScoring,
+          if (backtrackedTo) {
+            activeCursor.consecutiveBacktracks += 1;
+            activeCursor.current = backtrackedTo;
+            this.logger?.info(
+              'playlist-chain',
+              `Hop #${hopsPerformed}: Dead end after "${currentSeed.title}" by ${currentSeed.artist}; backtracking (step ${activeCursor.consecutiveBacktracks}/${effectiveBacktrackDepth}) to "${backtrackedTo.title}" by ${backtrackedTo.artist}.`,
             );
-            hopChecked += res.checked;
-            hopSkippedMissing += res.skippedMissing;
-            hopSkippedDuplicate += res.skippedDuplicate;
-            hopSkippedFiltered += res.skippedFiltered;
-            totalCandidatesChecked += res.checked;
-            totalSkippedMissing += res.skippedMissing;
-            totalSkippedDuplicate += res.skippedDuplicate;
-            totalSkippedFiltered += res.skippedFiltered;
-
-            if (res.freshMatch) {
-              matchedNext = res.freshMatch.track;
-              matchedScore = res.freshMatch.score;
-              matchedRank = res.freshMatch.rank;
-              matchSource = 'ListenBrainz similar-recordings';
-            } else if (res.cooldownFallback) {
-              cooldownFallback = {
-                ...res.cooldownFallback,
-                source: 'ListenBrainz similar-recordings',
-              };
-            }
+            continue;
           }
-        }
 
-        // Tier 1b: ListenBrainz MLHD historical similar recordings
-        if (!matchedNext && seedMbid) {
-          try {
-            const mlhdSimilar = await this.listenBrainzClient.getMlhdSimilarTracks({
-              mbid: seedMbid,
-              limit: config.similarLimit,
-              signal: params.signal,
-            });
-            if (mlhdSimilar.length > 0) {
-              const res = this.matchSimilarRecordings(
-                mlhdSimilar,
-                usedRatingKeys,
-                usedCanonicalKeys,
-                recentArtists,
-                usedArtistCounts,
-                config,
-                bridgeScoring,
-              );
-              hopChecked += res.checked;
-              hopSkippedMissing += res.skippedMissing;
-              hopSkippedDuplicate += res.skippedDuplicate;
-              hopSkippedFiltered += res.skippedFiltered;
-              totalCandidatesChecked += res.checked;
-              totalSkippedMissing += res.skippedMissing;
-              totalSkippedDuplicate += res.skippedDuplicate;
-              totalSkippedFiltered += res.skippedFiltered;
-
-              if (res.freshMatch) {
-                matchedNext = res.freshMatch.track;
-                matchedScore = res.freshMatch.score;
-                matchedRank = res.freshMatch.rank;
-                matchSource = 'ListenBrainz MLHD';
-              } else if (!cooldownFallback && res.cooldownFallback) {
-                cooldownFallback = { ...res.cooldownFallback, source: 'ListenBrainz MLHD' };
-              }
-            }
-          } catch {
-            // MLHD endpoint unavailable; continue to next tier
-          }
-        }
-
-        // Tier 2: ListenBrainz similar artists -> local tracks
-        if (!matchedNext) {
-          const artistTier = await this.trySimilarArtistsTier({
-            currentSeed,
-            anchorSeed,
-            usedRatingKeys,
-            usedCanonicalKeys,
-            recentArtists,
-            usedArtistCounts,
-            config,
-            bridge: bridgeScoring,
-            signal: params.signal,
-          });
-          hopSkippedFiltered += artistTier.skippedFiltered;
-          totalSkippedFiltered += artistTier.skippedFiltered;
-          if (artistTier.freshMatch) {
-            matchedNext = artistTier.freshMatch.track;
-            matchedScore = artistTier.freshMatch.score;
-            matchedRank = artistTier.freshMatch.rank;
-            matchSource = artistTier.freshMatch.source;
-          } else if (!cooldownFallback && artistTier.cooldownFallback) {
-            cooldownFallback = artistTier.cooldownFallback;
-          }
-        }
-
-        // Tier 3: Local Plex metadata similarity (genres, styles, moods, year)
-        if (!matchedNext) {
-          const localTier = this.tryLocalMetadataTier({
-            currentSeed,
-            anchorSeed,
-            usedRatingKeys,
-            usedCanonicalKeys,
-            recentArtists,
-            usedArtistCounts,
-            config,
-            bridge: bridgeScoring,
-          });
-          hopSkippedFiltered += localTier.skippedFiltered;
-          totalSkippedFiltered += localTier.skippedFiltered;
-          if (localTier.freshMatch) {
-            matchedNext = localTier.freshMatch.track;
-            matchedScore = localTier.freshMatch.score;
-            matchedRank = localTier.freshMatch.rank;
-            matchSource = localTier.freshMatch.source;
-          } else if (!cooldownFallback && localTier.cooldownFallback) {
-            cooldownFallback = localTier.cooldownFallback;
-          }
-        }
-
-        // Fallback: allow cooldown artist if no fresh artist was found across any tier
-        if (!matchedNext && cooldownFallback) {
-          matchedNext = cooldownFallback.track;
-          matchedScore = cooldownFallback.score;
-          matchedRank = cooldownFallback.rank;
-          matchSource = cooldownFallback.source;
-        }
-
-        if (!matchedNext) {
           if (fallbackSeeds.length > 0) {
             const nextFallback = fallbackSeeds.shift()!;
             this.logger?.info(
@@ -1450,6 +1800,8 @@ export class PlaylistChainService {
         addedCount += 1;
 
         const previousSeed = currentSeed;
+        activeCursor.consecutiveBacktracks = 0;
+        activeCursor.history.push(matchedNext);
         activeCursor.current = matchedNext;
         cursorIdx = (cursorIdx + 1) % seedCursors.length;
 

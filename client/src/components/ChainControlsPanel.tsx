@@ -9,6 +9,7 @@ export interface ChainControlsValue {
   artistCooldown: number;
   discoveryBias: number;
   similarLimit: number;
+  backtrackDepth: number;
   genres: string[];
   styles: string[];
   moods: string[];
@@ -20,11 +21,13 @@ export function createInitialChainControls(defaults?: {
   artistCooldown?: number;
   discoveryBias?: number;
   similarLimit?: number;
+  backtrackDepth?: number;
 }): ChainControlsValue {
   return {
     artistCooldown: defaults?.artistCooldown ?? 2,
     discoveryBias: defaults?.discoveryBias ?? 0,
     similarLimit: defaults?.similarLimit ?? 100,
+    backtrackDepth: defaults?.backtrackDepth ?? 3,
     genres: [],
     styles: [],
     moods: [],
@@ -49,6 +52,7 @@ export function toChainControlOptions(value: ChainControlsValue): ChainControlOp
     artistCooldown: value.artistCooldown,
     discoveryBias: value.discoveryBias,
     similarLimit: value.similarLimit,
+    backtrackDepth: value.backtrackDepth,
     ...(hasFilters ? { filters } : {}),
   };
 }
@@ -168,6 +172,7 @@ export function ChainControlsPanel({
         <span className="chain-controls-summary-meta">
           Cooldown: {value.artistCooldown === 0 ? 'Off' : `${value.artistCooldown} hops`} · Bias:{' '}
           {biasPercent}%
+          {value.backtrackDepth > 0 ? ` · Backtrack: ${value.backtrackDepth}` : ''}
           {activeFilterCount > 0 ? ` · ${activeFilterCount} filter${activeFilterCount === 1 ? '' : 's'}` : ''}
         </span>
       </summary>
@@ -217,6 +222,30 @@ export function ChainControlsPanel({
                 const parsed = Math.floor(Number(e.target.value));
                 if (Number.isFinite(parsed)) {
                   onChange({ ...value, similarLimit: Math.min(200, Math.max(20, parsed)) });
+                }
+              }}
+            />
+          </div>
+
+          <div className="form-group">
+            <label htmlFor={`${baseId}-backtrack-depth`}>Dead-end backtrack depth</label>
+            <span id={`${baseId}-backtrack-hint`} className="field-hint">
+              Prior tracks to step back through on dead ends (0 disables).
+            </span>
+            <input
+              id={`${baseId}-backtrack-depth`}
+              type="number"
+              inputMode="numeric"
+              min={0}
+              max={20}
+              step={1}
+              disabled={disabled}
+              value={value.backtrackDepth}
+              aria-describedby={`${baseId}-backtrack-hint`}
+              onChange={(e) => {
+                const parsed = Math.floor(Number(e.target.value));
+                if (Number.isFinite(parsed)) {
+                  onChange({ ...value, backtrackDepth: Math.min(20, Math.max(0, parsed)) });
                 }
               }}
             />

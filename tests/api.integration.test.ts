@@ -337,6 +337,47 @@ describe('PlexBrainz HTTP API Integration', () => {
     );
     const playlistId = genBody.playlist.id;
 
+    // 6a. Generate a separate 2-track playlist from '20' to test per-track swap via HTTP API
+    const swapGenRes = await fetch(`${baseUrl}/api/playlists/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        seedRatingKey: '20',
+        limit: 2,
+        artistCooldown: 0,
+        discoveryBias: 0,
+      }),
+    });
+    assert.equal(swapGenRes.status, 201);
+    const swapGenBody = (await swapGenRes.json()) as { playlist: PlaylistDetail };
+    const swapPlaylistId = swapGenBody.playlist.id;
+    const swapTrackId = swapGenBody.playlist.tracks[1]!.id;
+
+    const swapRes = await fetch(`${baseUrl}/api/playlists/${swapPlaylistId}/tracks/${swapTrackId}/swap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(swapRes.status, 200);
+    const swapBody = (await swapRes.json()) as {
+      playlist: PlaylistDetail;
+      previousTrack: { ratingKey: string };
+      swappedTrack: { ratingKey: string; candidateRank: number };
+    };
+    assert.equal(swapBody.previousTrack.ratingKey, '10');
+    assert.equal(swapBody.swappedTrack.ratingKey, '30');
+    assert.equal(swapBody.swappedTrack.candidateRank, 2);
+
+    const swapExhaustedRes = await fetch(
+      `${baseUrl}/api/playlists/${swapPlaylistId}/tracks/${swapTrackId}/swap`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      },
+    );
+    assert.equal(swapExhaustedRes.status, 409);
+
     // 6b. Playlist context tags endpoint returns genres/styles/moods for tracks in the playlist
     const tagsRes = await fetch(`${baseUrl}/api/playlists/${playlistId}/tags`);
     assert.equal(tagsRes.status, 200);

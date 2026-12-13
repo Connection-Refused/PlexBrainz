@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { AppDatabase } from './database.js';
 import {
   normalizePlexUrl,
@@ -11,11 +12,17 @@ const SETTING_KEYS = {
   plexUrl: 'plex_url',
   plexToken: 'plex_token',
   plexMachineId: 'plex_machine_id',
+  plexClientIdentifier: 'plex_client_identifier',
   plexSectionIds: 'plex_section_ids',
   syncIntervalMinutes: 'sync_interval_minutes',
   defaultArtistCooldown: 'default_artist_cooldown',
   defaultDiscoveryBias: 'default_discovery_bias',
   defaultSimilarLimit: 'default_similar_limit',
+  lidarrUrl: 'lidarr_url',
+  lidarrApiKey: 'lidarr_api_key',
+  lidarrQualityProfileId: 'lidarr_quality_profile_id',
+  lidarrMetadataProfileId: 'lidarr_metadata_profile_id',
+  lidarrRootFolderPath: 'lidarr_root_folder_path',
 } as const;
 
 export const DEFAULT_ARTIST_COOLDOWN = 2;
@@ -68,6 +75,11 @@ export class SettingsRepo {
     const artistCooldownRaw = this.getRaw(SETTING_KEYS.defaultArtistCooldown);
     const discoveryBiasRaw = this.getRaw(SETTING_KEYS.defaultDiscoveryBias);
     const similarLimitRaw = this.getRaw(SETTING_KEYS.defaultSimilarLimit);
+    const lidarrUrlRaw = this.getRaw(SETTING_KEYS.lidarrUrl);
+    const lidarrApiKeyRaw = this.getRaw(SETTING_KEYS.lidarrApiKey);
+    const lidarrQualityRaw = this.getRaw(SETTING_KEYS.lidarrQualityProfileId);
+    const lidarrMetadataRaw = this.getRaw(SETTING_KEYS.lidarrMetadataProfileId);
+    const lidarrRootFolderRaw = this.getRaw(SETTING_KEYS.lidarrRootFolderPath);
 
     let plexSectionIds = this.envDefaults.plexSectionIds;
     if (plexSectionIdsRaw !== null) {
@@ -93,6 +105,19 @@ export class SettingsRepo {
       defaultArtistCooldown: parseBoundedInt(artistCooldownRaw, 0, 20, DEFAULT_ARTIST_COOLDOWN),
       defaultDiscoveryBias: parseBoundedFloat(discoveryBiasRaw, 0, 1, DEFAULT_DISCOVERY_BIAS),
       defaultSimilarLimit: parseBoundedInt(similarLimitRaw, 20, 200, DEFAULT_SIMILAR_LIMIT),
+      lidarrUrl:
+        lidarrUrlRaw !== null ? normalizePlexUrl(lidarrUrlRaw) : (this.envDefaults.lidarrUrl ?? ''),
+      lidarrApiKey:
+        lidarrApiKeyRaw !== null ? lidarrApiKeyRaw : (this.envDefaults.lidarrApiKey ?? ''),
+      lidarrQualityProfileId:
+        lidarrQualityRaw !== null && Number.isInteger(Number(lidarrQualityRaw)) && Number(lidarrQualityRaw) > 0
+          ? Number(lidarrQualityRaw)
+          : null,
+      lidarrMetadataProfileId:
+        lidarrMetadataRaw !== null && Number.isInteger(Number(lidarrMetadataRaw)) && Number(lidarrMetadataRaw) > 0
+          ? Number(lidarrMetadataRaw)
+          : null,
+      lidarrRootFolderPath: lidarrRootFolderRaw !== null ? lidarrRootFolderRaw.trim() : '',
     };
   }
 
@@ -104,9 +129,13 @@ export class SettingsRepo {
         const existingUrl = this.getSettings().plexUrl;
         this.setRaw(SETTING_KEYS.plexUrl, normalized, now);
         // Reset cached machine identifier when switching Plex servers
-        if (normalized !== existingUrl) {
+        if (normalized !== existingUrl && patch.plexMachineId === undefined) {
           this.setRaw(SETTING_KEYS.plexMachineId, '', now);
         }
+      }
+
+      if (patch.plexMachineId !== undefined) {
+        this.setRaw(SETTING_KEYS.plexMachineId, patch.plexMachineId.trim(), now);
       }
 
       if (patch.clearPlexToken) {
@@ -149,6 +178,36 @@ export class SettingsRepo {
           this.setRaw(SETTING_KEYS.defaultSimilarLimit, String(similarLimit), now);
         }
       }
+
+      if (patch.lidarrUrl !== undefined) {
+        this.setRaw(SETTING_KEYS.lidarrUrl, normalizePlexUrl(patch.lidarrUrl), now);
+      }
+
+      if (patch.clearLidarrApiKey) {
+        this.setRaw(SETTING_KEYS.lidarrApiKey, '', now);
+      } else if (patch.lidarrApiKey !== undefined && patch.lidarrApiKey.trim() !== '') {
+        this.setRaw(SETTING_KEYS.lidarrApiKey, patch.lidarrApiKey.trim(), now);
+      }
+
+      if (patch.lidarrQualityProfileId !== undefined) {
+        const val =
+          patch.lidarrQualityProfileId !== null && Number.isInteger(Number(patch.lidarrQualityProfileId))
+            ? String(Number(patch.lidarrQualityProfileId))
+            : '';
+        this.setRaw(SETTING_KEYS.lidarrQualityProfileId, val, now);
+      }
+
+      if (patch.lidarrMetadataProfileId !== undefined) {
+        const val =
+          patch.lidarrMetadataProfileId !== null && Number.isInteger(Number(patch.lidarrMetadataProfileId))
+            ? String(Number(patch.lidarrMetadataProfileId))
+            : '';
+        this.setRaw(SETTING_KEYS.lidarrMetadataProfileId, val, now);
+      }
+
+      if (patch.lidarrRootFolderPath !== undefined) {
+        this.setRaw(SETTING_KEYS.lidarrRootFolderPath, patch.lidarrRootFolderPath.trim(), now);
+      }
     });
 
     return this.getSettings();
@@ -157,5 +216,15 @@ export class SettingsRepo {
   setMachineId(machineId: string): void {
     const now = new Date().toISOString();
     this.setRaw(SETTING_KEYS.plexMachineId, machineId.trim(), now);
+  }
+
+  getOrCreateClientIdentifier(): string {
+    const existing = this.getRaw(SETTING_KEYS.plexClientIdentifier);
+    if (existing && existing.trim() !== '') {
+      return existing.trim();
+    }
+    const generated = `plexbrainz-${crypto.randomUUID()}`;
+    this.setRaw(SETTING_KEYS.plexClientIdentifier, generated, new Date().toISOString());
+    return generated;
   }
 }

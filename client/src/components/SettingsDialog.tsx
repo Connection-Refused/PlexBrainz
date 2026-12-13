@@ -1,11 +1,19 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type {
+  LidarrTestResult,
   PlexMusicSection,
+  PlexServerResource,
   PlexTestResult,
   PublicSettings,
   UpdateSettingsPayload,
 } from '../../../shared/types';
-import { fetchPlexSections, testPlexConnection } from '../api';
+import {
+  fetchPlexSections,
+  pollPlexAuthPin,
+  startPlexAuthPin,
+  testLidarrConnection,
+  testPlexConnection,
+} from '../api';
 import { AlertIcon, CheckCircleIcon, CloseIcon, EyeIcon, EyeOffIcon } from './Icons';
 import { formatDiscoveryBiasLabel } from './ChainControlsPanel';
 
@@ -47,6 +55,7 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
 
   const [plexUrl, setPlexUrl] = useState('');
   const [plexToken, setPlexToken] = useState('');
+  const [plexMachineId, setPlexMachineId] = useState('');
   const [showPlexToken, setShowPlexToken] = useState(false);
   const [syncIntervalMinutes, setSyncIntervalMinutes] = useState(60);
   const [selectedSectionIds, setSelectedSectionIds] = useState<string[]>([]);
@@ -61,6 +70,38 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
   const [urlError, setUrlError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
 
+  const [authPolling, setAuthPolling] = useState(false);
+  const [authUrl, setAuthUrl] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [oauthServers, setOauthServers] = useState<PlexServerResource[]>([]);
+  const [selectedServerId, setSelectedServerId] = useState('');
+  const authTimerRef = useRef<number | null>(null);
+
+  const [lidarrUrl, setLidarrUrl] = useState('');
+  const [lidarrApiKey, setLidarrApiKey] = useState('');
+  const [lidarrQualityProfileId, setLidarrQualityProfileId] = useState<number | null>(null);
+  const [lidarrMetadataProfileId, setLidarrMetadataProfileId] = useState<number | null>(null);
+  const [lidarrRootFolderPath, setLidarrRootFolderPath] = useState('');
+  const [testingLidarr, setTestingLidarr] = useState(false);
+  const [lidarrTestResult, setLidarrTestResult] = useState<LidarrTestResult | null>(null);
+
+  const stopAuthPolling = () => {
+    if (authTimerRef.current !== null) {
+      window.clearInterval(authTimerRef.current);
+      authTimerRef.current = null;
+    }
+    setAuthPolling(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (authTimerRef.current !== null) {
+        window.clearInterval(authTimerRef.current);
+        authTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // Sync open prop with native <dialog>.showModal() / .close()
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -73,6 +114,7 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
       if (settings) {
         setPlexUrl(settings.plexUrl);
         setPlexToken('');
+        setPlexMachineId(settings.plexMachineId);
         setShowPlexToken(false);
         setSyncIntervalMinutes(settings.syncIntervalMinutes);
         setSelectedSectionIds(settings.plexSectionIds);
@@ -82,6 +124,18 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
         setUrlError(null);
         setSaveError(null);
         setTestResult(null);
+        setAuthError(null);
+        setAuthUrl(null);
+        setOauthServers([]);
+        setSelectedServerId('');
+        stopAuthPolling();
+
+        setLidarrUrl(settings.lidarrUrl);
+        setLidarrApiKey('');
+        setLidarrQualityProfileId(settings.lidarrQualityProfileId);
+        setLidarrMetadataProfileId(settings.lidarrMetadataProfileId);
+        setLidarrRootFolderPath(settings.lidarrRootFolderPath);
+        setLidarrTestResult(null);
 
         if (settings.plexUrl && settings.hasPlexToken) {
           void fetchPlexSections()
@@ -91,10 +145,121 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
             });
         }
       }
-    } else if (dialog.open) {
-      dialog.close();
+    } else {
+      stopAuthPolling();
+      if (dialog.open) {
+        dialog.close();
+      }
     }
   }, [open, settings]);
+
+  const handleStartPlexAuth = async () => {
+    stopAuthPolling();
+    setAuthError(null);
+    setAuthUrl(null);
+    setOauthServers([]);
+
+    try {
+      const pin = await startPlexAuthPin();
+      setAuthUrl(pin.authUrl);
+      setAuthPolling(true);
+      window.open(pin.authUrl, 'plex-oauth', 'width=600,height=720');
+
+      const startedAt = Date.now();
+      authTimerRef.current = window.setInterval(() => {
+        if (Date.now() - startedAt > 5 * 60 * 1000) {
+          stopAuthPolling();
+          setAuthError('Plex sign-in timed out. Please try again.');
+          return;
+        }
+        void pollPlexAuthPin(pin.pinId)
+          .then((poll) => {
+            if (!poll.authorized) {
+              if (poll.error) {
+                stopAuthPolling();
+                setAuthError(poll.error);
+              }
+              return;
+            }
+            stopAuthPolling();
+            setAuthUrl(null);
+            if (poll.authToken) {
+              setPlexToken(poll.authToken);
+            }
+            const servers = poll.servers ?? [];
+            setOauthServers(servers);
+            if (servers.length > 0) {
+              const first = servers[0]!;
+              setSelectedServerId(first.machineIdentifier);
+              setPlexMachineId(first.machineIdentifier);
+              setPlexUrl(first.preferredUri);
+              setUrlError(null);
+              if (poll.authToken) {
+                setTesting(true);
+                void testPlexConnection({
+                  plexUrl: first.preferredUri,
+                  plexToken: poll.authToken,
+                })
+                  .then((res) => {
+                    setTestResult(res);
+                    if (res.ok && res.sections) {
+                      setSections(res.sections);
+                    }
+                  })
+                  .catch(() => {})
+                  .finally(() => setTesting(false));
+              }
+            }
+          })
+          .catch((err) => {
+            stopAuthPolling();
+            setAuthError(err instanceof Error ? err.message : 'Failed to check Plex sign-in.');
+          });
+      }, 2000);
+    } catch (err) {
+      setAuthPolling(false);
+      setAuthError(err instanceof Error ? err.message : 'Failed to start Plex sign-in.');
+    }
+  };
+
+  const handleSelectOAuthServer = (machineId: string) => {
+    setSelectedServerId(machineId);
+    const server = oauthServers.find((s) => s.machineIdentifier === machineId);
+    if (!server) return;
+    setPlexMachineId(server.machineIdentifier);
+    setPlexUrl(server.preferredUri);
+    setUrlError(null);
+  };
+
+  const handleTestLidarr = async () => {
+    setTestingLidarr(true);
+    setLidarrTestResult(null);
+    try {
+      const result = await testLidarrConnection({
+        lidarrUrl: lidarrUrl.trim() || undefined,
+        lidarrApiKey: lidarrApiKey.trim() || undefined,
+      });
+      setLidarrTestResult(result);
+      if (result.ok) {
+        if (!lidarrQualityProfileId && result.qualityProfiles?.[0]) {
+          setLidarrQualityProfileId(result.qualityProfiles[0].id);
+        }
+        if (!lidarrMetadataProfileId && result.metadataProfiles?.[0]) {
+          setLidarrMetadataProfileId(result.metadataProfiles[0].id);
+        }
+        if (!lidarrRootFolderPath && result.rootFolders?.[0]) {
+          setLidarrRootFolderPath(result.rootFolders[0].path);
+        }
+      }
+    } catch (err) {
+      setLidarrTestResult({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Lidarr connection test failed',
+      });
+    } finally {
+      setTestingLidarr(false);
+    }
+  };
 
   const handleToggleSection = (sectionKey: string) => {
     setSelectedSectionIds((prev) =>
@@ -146,11 +311,17 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
       await onSave({
         plexUrl: plexUrl.trim(),
         plexToken: plexToken.trim() || undefined,
+        plexMachineId: plexMachineId.trim() || undefined,
         plexSectionIds: selectedSectionIds,
         syncIntervalMinutes,
         defaultArtistCooldown,
         defaultDiscoveryBias,
         defaultSimilarLimit,
+        lidarrUrl: lidarrUrl.trim(),
+        lidarrApiKey: lidarrApiKey.trim() || undefined,
+        lidarrQualityProfileId,
+        lidarrMetadataProfileId,
+        lidarrRootFolderPath: lidarrRootFolderPath.trim(),
       });
       onClose();
     } catch (err) {
@@ -200,6 +371,96 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
               </div>
             </div>
           )}
+
+          <div className="form-group">
+            <label>Plex Account Sign-In</label>
+            <span className="field-hint">
+              Sign in with your Plex account to automatically discover your servers and fill in your
+              token, or enter your server URL and token manually below.
+            </span>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={authPolling}
+                onClick={() => void handleStartPlexAuth()}
+              >
+                {authPolling ? 'Waiting for Plex Sign-In…' : 'Sign in with Plex'}
+              </button>
+              {authPolling && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => {
+                    stopAuthPolling();
+                    setAuthUrl(null);
+                  }}
+                >
+                  Cancel Sign-In
+                </button>
+              )}
+              {authUrl && authPolling && (
+                <a
+                  href={authUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="field-hint"
+                  style={{ textDecoration: 'underline' }}
+                >
+                  Open Plex sign-in page
+                </a>
+              )}
+            </div>
+            {authError && (
+              <p className="field-error" role="alert">
+                <AlertIcon size={15} />
+                <span>{authError}</span>
+              </p>
+            )}
+            {oauthServers.length > 0 && (
+              <div className="form-stack" style={{ marginTop: '0.65rem' }}>
+                <div className="form-group">
+                  <label htmlFor="settings-oauth-server">Discovered Plex Server</label>
+                  <select
+                    id="settings-oauth-server"
+                    value={selectedServerId}
+                    onChange={(e) => handleSelectOAuthServer(e.target.value)}
+                  >
+                    {oauthServers.map((srv) => (
+                      <option key={srv.machineIdentifier} value={srv.machineIdentifier}>
+                        {srv.name} ({srv.owned ? 'Owned' : 'Shared'}) — {srv.preferredUri}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {(() => {
+                  const activeServer = oauthServers.find(
+                    (s) => s.machineIdentifier === selectedServerId,
+                  );
+                  if (!activeServer || activeServer.connections.length <= 1) return null;
+                  return (
+                    <div className="form-group">
+                      <label htmlFor="settings-oauth-connection">Server Connection URI</label>
+                      <select
+                        id="settings-oauth-connection"
+                        value={plexUrl}
+                        onChange={(e) => {
+                          setPlexUrl(e.target.value);
+                          setUrlError(null);
+                        }}
+                      >
+                        {activeServer.connections.map((conn) => (
+                          <option key={conn.uri} value={conn.uri}>
+                            {conn.uri} ({conn.local ? 'Local' : conn.relay ? 'Relay' : 'Remote'})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
+          </div>
 
           <div className="form-group">
             <label htmlFor="settings-plex-url">Plex Server URL</label>
@@ -432,6 +693,133 @@ export function SettingsDialog({ open, settings, onClose, onSave }: SettingsDial
                   }
                 }}
               />
+            </div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Lidarr Integration (Optional)</legend>
+            <p className="field-hint" style={{ marginBottom: '0.65rem' }}>
+              Connect Lidarr to add albums for missing ListenBrainz recommendations directly from
+              the Missing Matches panel.
+            </p>
+            <div className="form-stack">
+              <div className="form-group">
+                <label htmlFor="settings-lidarr-url">Lidarr URL</label>
+                <input
+                  id="settings-lidarr-url"
+                  type="url"
+                  value={lidarrUrl}
+                  onChange={(e) => setLidarrUrl(e.target.value)}
+                  placeholder="http://192.168.1.10:8686"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                />
+              </div>
+
+              <div className="form-group">
+                <label htmlFor="settings-lidarr-api-key">
+                  Lidarr API Key{' '}
+                  {settings?.hasLidarrApiKey && (
+                    <span className="badge badge-synced" style={{ marginInlineStart: '0.4rem' }}>
+                      <CheckCircleIcon size={11} />
+                      <span>Saved</span>
+                    </span>
+                  )}
+                </label>
+                <input
+                  id="settings-lidarr-api-key"
+                  type="password"
+                  value={lidarrApiKey}
+                  onChange={(e) => setLidarrApiKey(e.target.value)}
+                  placeholder={settings?.hasLidarrApiKey ? '•••••••••••• (saved)' : 'Enter Lidarr API Key'}
+                  autoComplete="off"
+                />
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={testingLidarr}
+                  onClick={() => void handleTestLidarr()}
+                >
+                  {testingLidarr ? 'Testing Lidarr…' : 'Test Lidarr Connection'}
+                </button>
+                {lidarrTestResult && (
+                  <div
+                    className={`banner ${lidarrTestResult.ok ? 'banner-success' : 'banner-error'}`}
+                    style={{ marginTop: '0.65rem' }}
+                    role={lidarrTestResult.ok ? 'status' : 'alert'}
+                  >
+                    <div className="banner-body">
+                      {lidarrTestResult.ok ? <CheckCircleIcon size={18} /> : <AlertIcon size={18} />}
+                      <span>
+                        {lidarrTestResult.ok
+                          ? `Connected to Lidarr v${lidarrTestResult.version ?? 'unknown'}.`
+                          : lidarrTestResult.error}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {lidarrTestResult?.ok && (
+                <div className="chain-controls-grid">
+                  {lidarrTestResult.qualityProfiles && lidarrTestResult.qualityProfiles.length > 0 && (
+                    <div className="form-group">
+                      <label htmlFor="settings-lidarr-quality">Quality Profile</label>
+                      <select
+                        id="settings-lidarr-quality"
+                        value={lidarrQualityProfileId ?? ''}
+                        onChange={(e) =>
+                          setLidarrQualityProfileId(e.target.value ? Number(e.target.value) : null)
+                        }
+                      >
+                        {lidarrTestResult.qualityProfiles.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  {lidarrTestResult.metadataProfiles && lidarrTestResult.metadataProfiles.length > 0 && (
+                    <div className="form-group">
+                      <label htmlFor="settings-lidarr-metadata">Metadata Profile</label>
+                      <select
+                        id="settings-lidarr-metadata"
+                        value={lidarrMetadataProfileId ?? ''}
+                        onChange={(e) =>
+                          setLidarrMetadataProfileId(e.target.value ? Number(e.target.value) : null)
+                        }
+                      >
+                        {lidarrTestResult.metadataProfiles.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  {lidarrTestResult.rootFolders && lidarrTestResult.rootFolders.length > 0 && (
+                    <div className="form-group">
+                      <label htmlFor="settings-lidarr-root">Root Folder</label>
+                      <select
+                        id="settings-lidarr-root"
+                        value={lidarrRootFolderPath}
+                        onChange={(e) => setLidarrRootFolderPath(e.target.value)}
+                      >
+                        {lidarrTestResult.rootFolders.map((r) => (
+                          <option key={r.id} value={r.path}>
+                            {r.path}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </fieldset>
         </form>

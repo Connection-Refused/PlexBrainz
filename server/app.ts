@@ -7,10 +7,12 @@ import { SettingsRepo } from './db/settingsRepo.js';
 import { TrackRepo } from './db/trackRepo.js';
 import { PlaylistRepo } from './db/playlistRepo.js';
 import { PlexClient, type FetchLike } from './services/plexClient.js';
+import { LidarrClient } from './services/lidarrClient.js';
 import { ListenBrainzClient } from './services/listenbrainzClient.js';
 import { LibrarySyncService } from './services/librarySync.js';
 import { PlaylistChainService } from './services/playlistChain.js';
 import { PlaylistSyncService } from './services/playlistSync.js';
+import { PlaylistSchedulerService } from './services/playlistScheduler.js';
 import { VersionCheckService } from './services/versionCheck.js';
 import { LogBuffer } from './services/logBuffer.js';
 import { createSettingsRouter } from './routes/settings.js';
@@ -39,6 +41,7 @@ export interface AppInstance {
   librarySync: LibrarySyncService;
   playlistChain: PlaylistChainService;
   playlistSync: PlaylistSyncService;
+  playlistScheduler: PlaylistSchedulerService;
   logBuffer: LogBuffer;
   close: () => void;
 }
@@ -56,6 +59,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const playlistRepo = new PlaylistRepo(database);
 
   const plexClient = new PlexClient({ fetchFn: options.fetchFn });
+  const lidarrClient = new LidarrClient({ fetchFn: options.fetchFn });
   const listenBrainzClient = new ListenBrainzClient({ fetchFn: options.fetchFn });
   const logBuffer = new LogBuffer();
   const librarySync = new LibrarySyncService(settingsRepo, trackRepo, plexClient, {
@@ -85,10 +89,18 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     chunkSize: options.playlistSyncChunkSize ?? 50,
     trackRepo,
   });
+  const playlistScheduler = new PlaylistSchedulerService(
+    playlistRepo,
+    settingsRepo,
+    playlistChain,
+    playlistSync,
+    { logger: logBuffer },
+  );
   const versionCheck = new VersionCheckService({ fetchFn: options.fetchFn });
 
   if (options.startScheduler) {
     librarySync.configureScheduler();
+    playlistScheduler.start();
   }
 
   const app = express();
@@ -115,6 +127,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     createSettingsRouter({
       settingsRepo,
       plexClient,
+      lidarrClient,
       librarySync,
     }),
   );
@@ -136,6 +149,9 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       playlistRepo,
       playlistChain,
       playlistSync,
+      playlistScheduler,
+      settingsRepo,
+      lidarrClient,
     }),
   );
 
@@ -185,9 +201,11 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     librarySync,
     playlistChain,
     playlistSync,
+    playlistScheduler,
     logBuffer,
     close: () => {
       librarySync.stopScheduler();
+      playlistScheduler.stop();
       database.close();
     },
   };

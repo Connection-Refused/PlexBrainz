@@ -1,4 +1,5 @@
 import type {
+  AddToLidarrResult,
   AppVersionInfo,
   BulkImportPlexPlaylistsResult,
   ChainStepEvent,
@@ -8,14 +9,21 @@ import type {
   LibraryFilterOptions,
   LibraryStatus,
   LibraryTrack,
+  LidarrTestResult,
   LogEntry,
+  MissingTrackRecord,
   PlaylistDetail,
   PlaylistSummary,
   PlexAudioPlaylistSummary,
   PlexMusicSection,
+  PlexPinPollResult,
+  PlexPinStartResult,
   PlexTestResult,
   PublicSettings,
+  SwapTrackRequest,
+  SwapTrackResult,
   SyncRunRecord,
+  UpdatePlaylistScheduleRequest,
   UpdateSettingsPayload,
 } from '../../shared/types';
 
@@ -79,6 +87,69 @@ export async function fetchPlexSections(): Promise<PlexMusicSection[]> {
   const res = await fetch('/api/settings/plex-sections');
   const data = await parseJsonResponse<{ sections: PlexMusicSection[] }>(res);
   return data.sections;
+}
+
+export async function startPlexAuthPin(): Promise<PlexPinStartResult> {
+  const res = await fetch('/api/settings/plex-auth/pin', {
+    method: 'POST',
+  });
+  return parseJsonResponse<PlexPinStartResult>(res);
+}
+
+export async function pollPlexAuthPin(pinId: number): Promise<PlexPinPollResult> {
+  const res = await fetch(`/api/settings/plex-auth/pin/${pinId}`);
+  return parseJsonResponse<PlexPinPollResult>(res);
+}
+
+export async function testLidarrConnection(payload: {
+  lidarrUrl?: string;
+  lidarrApiKey?: string;
+}): Promise<LidarrTestResult> {
+  const res = await fetch('/api/settings/test-lidarr', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return (await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))) as LidarrTestResult;
+}
+
+export async function fetchMissingTracks(playlistId: number): Promise<MissingTrackRecord[]> {
+  const res = await fetch(`/api/playlists/${playlistId}/missing`);
+  const data = await parseJsonResponse<{ missing: MissingTrackRecord[] }>(res);
+  return data.missing;
+}
+
+export async function addMissingTrackToLidarr(
+  playlistId: number,
+  payload: { artist: string; title: string; recordingMbid?: string | null },
+): Promise<AddToLidarrResult> {
+  const res = await fetch(`/api/playlists/${playlistId}/missing/lidarr`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return (await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))) as AddToLidarrResult;
+}
+
+export async function updatePlaylistSchedule(
+  playlistId: number,
+  payload: UpdatePlaylistScheduleRequest,
+): Promise<PlaylistDetail> {
+  const res = await fetch(`/api/playlists/${playlistId}/schedule`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonResponse<{ playlist: PlaylistDetail }>(res);
+  return data.playlist;
+}
+
+export async function runPlaylistScheduleNow(playlistId: number): Promise<PlaylistDetail> {
+  const res = await fetch(`/api/playlists/${playlistId}/schedule/run`, {
+    method: 'POST',
+  });
+  const data = await parseJsonResponse<{ playlist: PlaylistDetail }>(res);
+  return data.playlist;
 }
 
 export async function fetchLibraryStatus(): Promise<LibraryStatus> {
@@ -195,6 +266,19 @@ export async function removeTrackFromPlaylistApi(
   });
   const data = await parseJsonResponse<{ playlist: PlaylistDetail }>(res);
   return data.playlist;
+}
+
+export async function swapPlaylistTrackApi(
+  playlistId: number,
+  trackId: number,
+  controls?: SwapTrackRequest,
+): Promise<SwapTrackResult> {
+  const res = await fetch(`/api/playlists/${playlistId}/tracks/${trackId}/swap`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(controls ?? {}),
+  });
+  return parseJsonResponse<SwapTrackResult>(res);
 }
 
 export async function reorderPlaylistTracksApi(

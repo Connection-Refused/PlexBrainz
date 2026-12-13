@@ -1,14 +1,18 @@
 import { Router } from 'express';
 import type { TrackRepo } from '../db/trackRepo.js';
 import type { PlaylistRepo } from '../db/playlistRepo.js';
+import type { SettingsRepo } from '../db/settingsRepo.js';
 import type { PlaylistChainService } from '../services/playlistChain.js';
 import { PlaylistSyncError, type PlaylistSyncService } from '../services/playlistSync.js';
+import type { PlaylistSchedulerService } from '../services/playlistScheduler.js';
+import type { LidarrClient } from '../services/lidarrClient.js';
 import { PlexClientError } from '../services/plexClient.js';
 import type {
   ChainControlOptions,
   ChainFilters,
   ContinueChainRequest,
   GeneratePlaylistRequest,
+  UpdatePlaylistScheduleRequest,
 } from '../../shared/types.js';
 
 function parseIdParam(raw: unknown): number | null {
@@ -62,6 +66,14 @@ function parseChainControls(body: Partial<ChainControlOptions>): ChainControlOpt
     controls.similarLimit = n;
   }
 
+  if (body.backtrackDepth !== undefined) {
+    const n = Number(body.backtrackDepth);
+    if (!Number.isInteger(n) || n < 0 || n > 20) {
+      throw new Error('backtrackDepth must be an integer between 0 and 20.');
+    }
+    controls.backtrackDepth = n;
+  }
+
   if (body.filters !== undefined && body.filters !== null) {
     if (typeof body.filters !== 'object' || Array.isArray(body.filters)) {
       throw new Error('filters must be an object.');
@@ -94,6 +106,9 @@ export function createPlaylistsRouter(deps: {
   playlistRepo: PlaylistRepo;
   playlistChain: PlaylistChainService;
   playlistSync: PlaylistSyncService;
+  playlistScheduler?: PlaylistSchedulerService;
+  settingsRepo?: SettingsRepo;
+  lidarrClient?: LidarrClient;
 }): Router {
   const router = Router();
 
@@ -529,6 +544,50 @@ export function createPlaylistsRouter(deps: {
     res.json({ playlist: updated });
   });
 
+  router.post('/:id/tracks/:trackId/swap', async (req, res) => {
+    const id = parseIdParam(req.params.id);
+    const trackId = parseIdParam(req.params.trackId);
+    if (!id || !trackId) {
+      res.status(400).json({ error: 'Invalid playlist or track ID.' });
+      return;
+    }
+
+    let controls: ChainControlOptions;
+    try {
+      controls = parseChainControls((req.body ?? {}) as Partial<ChainControlOptions>);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    try {
+      const result = await deps.playlistChain.swapTrack({
+        playlistId: id,
+        trackId,
+        ...controls,
+        signal: abortController.signal,
+      });
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const status = message.includes('not found')
+        ? 404
+        : message.includes('No alternative unused candidates')
+          ? 409
+          : message.includes('cannot be swapped') || message.includes('must be')
+            ? 400
+            : 502;
+      res.status(status).json({ error: message });
+    }
+  });
+
   router.put('/:id/reorder', (req, res) => {
     const id = parseIdParam(req.params.id);
     if (!id) {
@@ -595,6 +654,140 @@ export function createPlaylistsRouter(deps: {
         return;
       }
       res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.get('/:id/missing', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid playlist ID.' });
+      return;
+    }
+    const playlist = deps.playlistRepo.getPlaylistSummary(id);
+    if (!playlist) {
+      res.status(404).json({ error: `Playlist #${id} not found.` });
+      return;
+    }
+    const missing = deps.playlistRepo.getMissingTracks(id, 200);
+    res.json({ missing });
+  });
+
+  router.post('/:id/missing/lidarr', async (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid playlist ID.' });
+      return;
+    }
+    if (!deps.lidarrClient || !deps.settingsRepo) {
+      res.status(501).json({ ok: false, error: 'Lidarr integration is not enabled.' });
+      return;
+    }
+    const settings = deps.settingsRepo.getSettings();
+    if (!settings.lidarrUrl || !settings.lidarrApiKey) {
+      res.status(400).json({
+        ok: false,
+        error: 'Configure Lidarr URL and API Key in Settings first.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      artist?: string;
+      title?: string;
+      recordingMbid?: string | null;
+    };
+    const artist = typeof body.artist === 'string' ? body.artist.trim() : '';
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    if (!artist || !title) {
+      res.status(400).json({ ok: false, error: 'artist and title are required.' });
+      return;
+    }
+
+    try {
+      const result = await deps.lidarrClient.addAlbumForTrack({
+        lidarrUrl: settings.lidarrUrl,
+        lidarrApiKey: settings.lidarrApiKey,
+        artist,
+        title,
+        recordingMbid: typeof body.recordingMbid === 'string' ? body.recordingMbid : null,
+        qualityProfileId: settings.lidarrQualityProfileId,
+        metadataProfileId: settings.lidarrMetadataProfileId,
+        rootFolderPath: settings.lidarrRootFolderPath,
+      });
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  router.put('/:id/schedule', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid playlist ID.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Partial<UpdatePlaylistScheduleRequest>;
+    const interval = Number(body.scheduleIntervalMinutes);
+    if (!Number.isFinite(interval) || interval < 0 || interval > 43200) {
+      res.status(400).json({
+        error: 'scheduleIntervalMinutes must be between 0 (disabled) and 43200.',
+      });
+      return;
+    }
+
+    if (
+      body.scheduleMode !== undefined &&
+      body.scheduleMode !== 'regenerate' &&
+      body.scheduleMode !== 'rotate'
+    ) {
+      res.status(400).json({ error: 'scheduleMode must be "regenerate" or "rotate".' });
+      return;
+    }
+
+    if (body.scheduleRotateCount !== undefined) {
+      const n = Number(body.scheduleRotateCount);
+      if (!Number.isInteger(n) || n < 1 || n > 100) {
+        res.status(400).json({ error: 'scheduleRotateCount must be an integer between 1 and 100.' });
+        return;
+      }
+    }
+
+    const updated = deps.playlistRepo.updatePlaylistSchedule(id, {
+      scheduleIntervalMinutes: Math.floor(interval),
+      scheduleMode: body.scheduleMode,
+      scheduleRotateCount:
+        body.scheduleRotateCount !== undefined ? Math.floor(Number(body.scheduleRotateCount)) : undefined,
+      scheduleAutoSync:
+        body.scheduleAutoSync !== undefined ? Boolean(body.scheduleAutoSync) : undefined,
+    });
+    if (!updated) {
+      res.status(404).json({ error: `Playlist #${id} not found.` });
+      return;
+    }
+    const detail = deps.playlistRepo.getPlaylist(id);
+    res.json({ playlist: detail });
+  });
+
+  router.post('/:id/schedule/run', async (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid playlist ID.' });
+      return;
+    }
+    if (!deps.playlistScheduler) {
+      res.status(501).json({ error: 'Playlist scheduler is not enabled.' });
+      return;
+    }
+    try {
+      const playlist = await deps.playlistScheduler.runPlaylistSchedule(id);
+      res.json({ playlist });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      res.status(message.includes('not found') ? 404 : 500).json({ error: message });
     }
   });
 
