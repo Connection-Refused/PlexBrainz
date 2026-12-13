@@ -119,6 +119,22 @@ CREATE TABLE IF NOT EXISTS playlist_tracks (
 
 CREATE INDEX IF NOT EXISTS idx_playlist_tracks_playlist
   ON playlist_tracks(playlist_id, position);
+
+CREATE TABLE IF NOT EXISTS playlist_missing_tracks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+  canonical_key TEXT NOT NULL,
+  recording_mbid TEXT,
+  artist TEXT NOT NULL,
+  title TEXT NOT NULL,
+  hit_count INTEGER NOT NULL DEFAULT 1,
+  best_score REAL,
+  last_seen_at TEXT NOT NULL,
+  UNIQUE(playlist_id, canonical_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_playlist_missing_tracks_playlist
+  ON playlist_missing_tracks(playlist_id, hit_count DESC);
 `;
 
 export class AppDatabase {
@@ -169,6 +185,38 @@ export class AppDatabase {
     }
     if (!existingPlaylistCols.has('seed_mode')) {
       this.db.exec('ALTER TABLE playlists ADD COLUMN seed_mode TEXT;');
+    }
+    if (!existingPlaylistCols.has('schedule_interval_minutes')) {
+      this.db.exec(
+        'ALTER TABLE playlists ADD COLUMN schedule_interval_minutes INTEGER NOT NULL DEFAULT 0;',
+      );
+    }
+    if (!existingPlaylistCols.has('schedule_mode')) {
+      this.db.exec(
+        "ALTER TABLE playlists ADD COLUMN schedule_mode TEXT NOT NULL DEFAULT 'regenerate';",
+      );
+    }
+    if (!existingPlaylistCols.has('schedule_rotate_count')) {
+      this.db.exec(
+        'ALTER TABLE playlists ADD COLUMN schedule_rotate_count INTEGER NOT NULL DEFAULT 5;',
+      );
+    }
+    if (!existingPlaylistCols.has('schedule_auto_sync')) {
+      this.db.exec(
+        'ALTER TABLE playlists ADD COLUMN schedule_auto_sync INTEGER NOT NULL DEFAULT 0;',
+      );
+    }
+    if (!existingPlaylistCols.has('schedule_last_run_at')) {
+      this.db.exec('ALTER TABLE playlists ADD COLUMN schedule_last_run_at TEXT;');
+    }
+    if (!existingPlaylistCols.has('schedule_last_status')) {
+      this.db.exec('ALTER TABLE playlists ADD COLUMN schedule_last_status TEXT;');
+    }
+    if (!existingPlaylistCols.has('schedule_last_error')) {
+      this.db.exec('ALTER TABLE playlists ADD COLUMN schedule_last_error TEXT;');
+    }
+    if (!existingPlaylistCols.has('schedule_next_run_at')) {
+      this.db.exec('ALTER TABLE playlists ADD COLUMN schedule_next_run_at TEXT;');
     }
   }
 

@@ -91,6 +91,14 @@ export function PlaylistSidebar({
                     <span>
                       {pl.trackCount} {pl.trackCount === 1 ? 'track' : 'tracks'}
                     </span>
+                    {pl.scheduleIntervalMinutes > 0 && (
+                      <span
+                        className="badge"
+                        title={`Auto-refresh every ${pl.scheduleIntervalMinutes >= 1440 ? `${Math.round(pl.scheduleIntervalMinutes / 1440)}d` : `${Math.round(pl.scheduleIntervalMinutes / 60)}h`} (${pl.scheduleMode})`}
+                      >
+                        Auto
+                      </span>
+                    )}
                     {renderStatusBadge(pl.status)}
                   </span>
                 </button>

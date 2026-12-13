@@ -2,12 +2,19 @@ import { Router } from 'express';
 import { toPublicSettings, validatePlexUrl } from '../config.js';
 import type { SettingsRepo } from '../db/settingsRepo.js';
 import type { PlexClient } from '../services/plexClient.js';
+import type { LidarrClient } from '../services/lidarrClient.js';
 import type { LibrarySyncService } from '../services/librarySync.js';
-import type { PlexTestResult, UpdateSettingsPayload } from '../../shared/types.js';
+import type {
+  LidarrTestResult,
+  PlexPinPollResult,
+  PlexTestResult,
+  UpdateSettingsPayload,
+} from '../../shared/types.js';
 
 export function createSettingsRouter(deps: {
   settingsRepo: SettingsRepo;
   plexClient: PlexClient;
+  lidarrClient?: LidarrClient;
   librarySync: LibrarySyncService;
 }): Router {
   const router = Router();
@@ -82,6 +89,7 @@ export function createSettingsRouter(deps: {
     const updated = deps.settingsRepo.updateSettings({
       plexUrl: body.plexUrl,
       plexToken: typeof body.plexToken === 'string' ? body.plexToken : undefined,
+      plexMachineId: typeof body.plexMachineId === 'string' ? body.plexMachineId : undefined,
       clearPlexToken: Boolean(body.clearPlexToken),
       plexSectionIds: body.plexSectionIds?.map((s) => String(s).trim()).filter(Boolean),
       syncIntervalMinutes:
@@ -96,6 +104,23 @@ export function createSettingsRouter(deps: {
         body.defaultSimilarLimit !== undefined
           ? Math.floor(Number(body.defaultSimilarLimit))
           : undefined,
+      lidarrUrl: typeof body.lidarrUrl === 'string' ? body.lidarrUrl : undefined,
+      lidarrApiKey: typeof body.lidarrApiKey === 'string' ? body.lidarrApiKey : undefined,
+      clearLidarrApiKey: Boolean(body.clearLidarrApiKey),
+      lidarrQualityProfileId:
+        body.lidarrQualityProfileId === null
+          ? null
+          : body.lidarrQualityProfileId !== undefined
+            ? Math.floor(Number(body.lidarrQualityProfileId))
+            : undefined,
+      lidarrMetadataProfileId:
+        body.lidarrMetadataProfileId === null
+          ? null
+          : body.lidarrMetadataProfileId !== undefined
+            ? Math.floor(Number(body.lidarrMetadataProfileId))
+            : undefined,
+      lidarrRootFolderPath:
+        typeof body.lidarrRootFolderPath === 'string' ? body.lidarrRootFolderPath : undefined,
     });
 
     deps.librarySync.configureScheduler();
@@ -165,6 +190,80 @@ export function createSettingsRouter(deps: {
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
     }
+  });
+
+  router.post('/plex-auth/pin', async (_req, res) => {
+    try {
+      const clientIdentifier = deps.settingsRepo.getOrCreateClientIdentifier();
+      const pin = await deps.plexClient.createAuthPin(clientIdentifier);
+      res.json(pin);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.get('/plex-auth/pin/:pinId', async (req, res) => {
+    const pinId = Number(req.params.pinId);
+    if (!Number.isInteger(pinId) || pinId <= 0) {
+      res.status(400).json({ error: 'Invalid Plex PIN ID.' });
+      return;
+    }
+
+    try {
+      const clientIdentifier = deps.settingsRepo.getOrCreateClientIdentifier();
+      const status = await deps.plexClient.checkAuthPin(pinId, clientIdentifier);
+      if (!status.authorized || !status.authToken) {
+        const result: PlexPinPollResult = {
+          authorized: false,
+          expiresAt: status.expiresAt,
+        };
+        res.json(result);
+        return;
+      }
+
+      const servers = await deps.plexClient.getAccountResources(status.authToken, clientIdentifier);
+      const result: PlexPinPollResult = {
+        authorized: true,
+        authToken: status.authToken,
+        expiresAt: status.expiresAt,
+        servers,
+      };
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({
+        authorized: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  router.post('/test-lidarr', async (req, res) => {
+    if (!deps.lidarrClient) {
+      res.status(501).json({ ok: false, error: 'Lidarr client is not enabled.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { lidarrUrl?: string; lidarrApiKey?: string };
+    const stored = deps.settingsRepo.getSettings();
+    const lidarrUrl =
+      typeof body.lidarrUrl === 'string' && body.lidarrUrl.trim() !== ''
+        ? body.lidarrUrl.trim()
+        : stored.lidarrUrl;
+    const lidarrApiKey =
+      typeof body.lidarrApiKey === 'string' && body.lidarrApiKey.trim() !== ''
+        ? body.lidarrApiKey.trim()
+        : stored.lidarrApiKey;
+
+    if (!lidarrUrl || !lidarrApiKey) {
+      const result: LidarrTestResult = {
+        ok: false,
+        error: 'Both Lidarr URL and Lidarr API Key are required to test the connection.',
+      };
+      res.status(400).json(result);
+      return;
+    }
+
+    const result = await deps.lidarrClient.testConnection(lidarrUrl, lidarrApiKey);
+    res.status(result.ok ? 200 : 502).json(result);
   });
 
   return router;

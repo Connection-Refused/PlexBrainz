@@ -2,11 +2,15 @@ import type { AppDatabase } from './database.js';
 import type {
   ChainStopReason,
   LibraryTrack,
+  MissingTrackRecord,
   PlaylistDetail,
+  PlaylistScheduleMode,
+  PlaylistScheduleStatus,
   PlaylistStatus,
   PlaylistSummary,
   PlaylistTrack,
   SeedChainMode,
+  UpdatePlaylistScheduleRequest,
 } from '../../shared/types.js';
 
 export interface CreatePlaylistInput {
@@ -41,6 +45,14 @@ interface PlaylistSummaryRow {
   stop_reason: ChainStopReason | null;
   plex_playlist_id: string | null;
   plex_synced_at: string | null;
+  schedule_interval_minutes: number | null;
+  schedule_mode: PlaylistScheduleMode | null;
+  schedule_rotate_count: number | null;
+  schedule_auto_sync: number | null;
+  schedule_last_run_at: string | null;
+  schedule_last_status: PlaylistScheduleStatus | null;
+  schedule_last_error: string | null;
+  schedule_next_run_at: string | null;
   track_count: number;
   total_duration_ms: number;
   created_at: string;
@@ -96,6 +108,14 @@ function mapSummaryRow(row: PlaylistSummaryRow): PlaylistSummary {
     plexSyncedAt: row.plex_synced_at ? String(row.plex_synced_at) : null,
     trackCount: Number(row.track_count) || 0,
     totalDurationMs: Number(row.total_duration_ms) || 0,
+    scheduleIntervalMinutes: Number(row.schedule_interval_minutes ?? 0) || 0,
+    scheduleMode: row.schedule_mode === 'rotate' ? 'rotate' : 'regenerate',
+    scheduleRotateCount: Number(row.schedule_rotate_count ?? 5) || 5,
+    scheduleAutoSync: Boolean(row.schedule_auto_sync),
+    scheduleLastRunAt: row.schedule_last_run_at ? String(row.schedule_last_run_at) : null,
+    scheduleLastStatus: row.schedule_last_status ?? null,
+    scheduleLastError: row.schedule_last_error ? String(row.schedule_last_error) : null,
+    scheduleNextRunAt: row.schedule_next_run_at ? String(row.schedule_next_run_at) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -134,6 +154,14 @@ const SUMMARY_SELECT = `
     p.stop_reason,
     p.plex_playlist_id,
     p.plex_synced_at,
+    p.schedule_interval_minutes,
+    p.schedule_mode,
+    p.schedule_rotate_count,
+    p.schedule_auto_sync,
+    p.schedule_last_run_at,
+    p.schedule_last_status,
+    p.schedule_last_error,
+    p.schedule_next_run_at,
     p.created_at,
     p.updated_at,
     COUNT(pt.id) AS track_count,
@@ -631,5 +659,226 @@ export class PlaylistRepo {
   deletePlaylist(id: number): boolean {
     const res = this.database.db.prepare('DELETE FROM playlists WHERE id = ?').run(id);
     return Number(res.changes) > 0;
+  }
+
+  clearMissingTracks(playlistId: number): void {
+    this.database.db
+      .prepare('DELETE FROM playlist_missing_tracks WHERE playlist_id = ?')
+      .run(playlistId);
+  }
+
+  recordMissingTracks(
+    playlistId: number,
+    items: Array<{
+      canonicalKey: string;
+      recordingMbid: string | null;
+      artist: string;
+      title: string;
+      score: number | null;
+    }>,
+  ): void {
+    if (items.length === 0) return;
+    const now = new Date().toISOString();
+    const stmt = this.database.db.prepare(
+      `INSERT INTO playlist_missing_tracks (
+         playlist_id, canonical_key, recording_mbid, artist, title, hit_count, best_score, last_seen_at
+       ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+       ON CONFLICT(playlist_id, canonical_key) DO UPDATE SET
+         hit_count = playlist_missing_tracks.hit_count + 1,
+         recording_mbid = COALESCE(playlist_missing_tracks.recording_mbid, excluded.recording_mbid),
+         best_score = CASE
+           WHEN excluded.best_score IS NULL THEN playlist_missing_tracks.best_score
+           WHEN playlist_missing_tracks.best_score IS NULL THEN excluded.best_score
+           WHEN excluded.best_score > playlist_missing_tracks.best_score THEN excluded.best_score
+           ELSE playlist_missing_tracks.best_score
+         END,
+         last_seen_at = excluded.last_seen_at`,
+    );
+
+    this.database.transaction(() => {
+      for (const item of items) {
+        stmt.run(
+          playlistId,
+          item.canonicalKey,
+          item.recordingMbid,
+          item.artist,
+          item.title,
+          item.score,
+          now,
+        );
+      }
+    });
+  }
+
+  getMissingTracks(playlistId: number, limit = 100): MissingTrackRecord[] {
+    const rows = this.database.db
+      .prepare(
+        `SELECT id, playlist_id, canonical_key, recording_mbid, artist, title, hit_count, best_score, last_seen_at
+         FROM playlist_missing_tracks
+         WHERE playlist_id = ?
+         ORDER BY hit_count DESC, best_score DESC, artist ASC, title ASC
+         LIMIT ?`,
+      )
+      .all(playlistId, limit) as Array<{
+      id: number;
+      playlist_id: number;
+      canonical_key: string;
+      recording_mbid: string | null;
+      artist: string;
+      title: string;
+      hit_count: number;
+      best_score: number | null;
+      last_seen_at: string;
+    }>;
+
+    return rows.map((r) => ({
+      id: Number(r.id),
+      playlistId: Number(r.playlist_id),
+      canonicalKey: String(r.canonical_key),
+      recordingMbid: r.recording_mbid ? String(r.recording_mbid) : null,
+      artist: String(r.artist),
+      title: String(r.title),
+      hitCount: Number(r.hit_count),
+      bestScore: r.best_score !== null && r.best_score !== undefined ? Number(r.best_score) : null,
+      lastSeenAt: String(r.last_seen_at),
+    }));
+  }
+
+  updatePlaylistSchedule(
+    id: number,
+    patch: UpdatePlaylistScheduleRequest,
+  ): PlaylistSummary | null {
+    const existing = this.getPlaylistSummary(id);
+    if (!existing) return null;
+
+    const intervalMinutes = Math.max(0, Math.min(43200, Math.floor(patch.scheduleIntervalMinutes)));
+    const mode: PlaylistScheduleMode =
+      patch.scheduleMode === 'rotate' || (patch.scheduleMode === undefined && existing.scheduleMode === 'rotate')
+        ? 'rotate'
+        : 'regenerate';
+    const rotateCount =
+      patch.scheduleRotateCount !== undefined
+        ? Math.max(1, Math.min(100, Math.floor(patch.scheduleRotateCount)))
+        : existing.scheduleRotateCount;
+    const autoSync =
+      patch.scheduleAutoSync !== undefined ? patch.scheduleAutoSync : existing.scheduleAutoSync;
+
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const nextRunAt =
+      intervalMinutes > 0 ? new Date(nowMs + intervalMinutes * 60_000).toISOString() : null;
+
+    this.database.db
+      .prepare(
+        `UPDATE playlists
+         SET schedule_interval_minutes = ?,
+             schedule_mode = ?,
+             schedule_rotate_count = ?,
+             schedule_auto_sync = ?,
+             schedule_next_run_at = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(intervalMinutes, mode, rotateCount, autoSync ? 1 : 0, nextRunAt, now, id);
+
+    return this.getPlaylistSummary(id);
+  }
+
+  recordScheduleRun(
+    id: number,
+    result: {
+      status: PlaylistScheduleStatus;
+      error: string | null;
+      nextRunAt: string | null;
+      ranAt?: string;
+    },
+  ): PlaylistSummary | null {
+    const ranAt = result.ranAt ?? new Date().toISOString();
+    this.database.db
+      .prepare(
+        `UPDATE playlists
+         SET schedule_last_run_at = ?,
+             schedule_last_status = ?,
+             schedule_last_error = ?,
+             schedule_next_run_at = ?
+         WHERE id = ?`,
+      )
+      .run(ranAt, result.status, result.error, result.nextRunAt, id);
+    return this.getPlaylistSummary(id);
+  }
+
+  listDueScheduledPlaylists(nowIso = new Date().toISOString()): PlaylistSummary[] {
+    const rows = this.database.db
+      .prepare(
+        `${SUMMARY_SELECT}
+         WHERE p.schedule_interval_minutes > 0
+           AND (p.schedule_next_run_at IS NULL OR p.schedule_next_run_at <= ?)
+         GROUP BY p.id
+         ORDER BY p.schedule_next_run_at ASC, p.id ASC`,
+      )
+      .all(nowIso) as unknown as PlaylistSummaryRow[];
+    return rows.map(mapSummaryRow);
+  }
+
+  resetPlaylistForRegeneration(id: number): PlaylistSummary | null {
+    const existing = this.getPlaylistSummary(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.database.transaction(() => {
+      this.database.db.prepare('DELETE FROM playlist_tracks WHERE playlist_id = ?').run(id);
+      this.database.db.prepare('DELETE FROM playlist_missing_tracks WHERE playlist_id = ?').run(id);
+      this.database.db
+        .prepare(
+          `UPDATE playlists
+           SET status = 'building',
+               stop_reason = NULL,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(now, id);
+    });
+    return this.getPlaylistSummary(id);
+  }
+
+  trimOldestTracks(id: number, count: number): PlaylistDetail | null {
+    const existing = this.getPlaylist(id);
+    if (!existing) return null;
+    if (count <= 0 || existing.tracks.length <= 1) return existing;
+
+    const removeCount = Math.min(count, existing.tracks.length - 1);
+    const remaining = existing.tracks.slice(removeCount);
+    const now = new Date().toISOString();
+
+    this.database.transaction(() => {
+      this.database.db.prepare('DELETE FROM playlist_tracks WHERE playlist_id = ?').run(id);
+      const insert = this.database.db.prepare(
+        `INSERT INTO playlist_tracks (
+           playlist_id, position, rating_key, title, artist, album,
+           duration_ms, thumb, match_score, source_seed_rating_key, candidate_rank
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      remaining.forEach((track, idx) => {
+        insert.run(
+          id,
+          idx,
+          track.ratingKey,
+          track.title,
+          track.artist,
+          track.album,
+          track.durationMs,
+          track.thumb,
+          track.matchScore,
+          track.sourceSeedRatingKey,
+          track.candidateRank,
+        );
+      });
+      const nextStatus: PlaylistStatus =
+        existing.status === 'synced' ? 'modified' : existing.status;
+      this.database.db
+        .prepare('UPDATE playlists SET status = ?, updated_at = ? WHERE id = ?')
+        .run(nextStatus, now, id);
+    });
+
+    return this.getPlaylist(id);
   }
 }

@@ -50,6 +50,7 @@ export interface GeneratePlaylistParams extends ChainControlOptions {
   seedMode?: 'blend' | 'bridge';
   limit: number;
   name?: string;
+  existingPlaylistId?: number;
   onEvent?: (event: ChainStepEvent) => void;
   signal?: AbortSignal;
 }
@@ -341,6 +342,13 @@ export class PlaylistChainService {
     skippedMissing: number;
     skippedDuplicate: number;
     skippedFiltered: number;
+    missingCandidates: Array<{
+      canonicalKey: string;
+      recordingMbid: string | null;
+      artist: string;
+      title: string;
+      score: number | null;
+    }>;
   } {
     const basePoolSize = config.discoveryBias > 0 ? 1 + Math.round(config.discoveryBias * 7) : 1;
     const poolSize = bridge ? Math.max(15, basePoolSize) : basePoolSize;
@@ -350,6 +358,13 @@ export class PlaylistChainService {
     let skippedMissing = 0;
     let skippedDuplicate = 0;
     let skippedFiltered = 0;
+    const missingCandidates: Array<{
+      canonicalKey: string;
+      recordingMbid: string | null;
+      artist: string;
+      title: string;
+      score: number | null;
+    }> = [];
 
     for (let i = 0; i < similar.length; i += 1) {
       if (minRank > 0 && i + 1 <= minRank) {
@@ -378,6 +393,15 @@ export class PlaylistChainService {
           skippedDuplicate += 1;
         } else {
           skippedMissing += 1;
+          if (candidate.artist.trim() && candidate.name.trim()) {
+            missingCandidates.push({
+              canonicalKey: candidateCanonical,
+              recordingMbid: candidate.mbid ? candidate.mbid.toLowerCase() : null,
+              artist: candidate.artist.trim(),
+              title: candidate.name.trim(),
+              score: Number.isFinite(candidate.match) ? candidate.match : null,
+            });
+          }
         }
         continue;
       }
@@ -432,6 +456,7 @@ export class PlaylistChainService {
       skippedMissing,
       skippedDuplicate,
       skippedFiltered,
+      missingCandidates,
     };
   }
 
@@ -859,16 +884,26 @@ export class PlaylistChainService {
             : `${primarySeed.title} + ${seedTracks.length - 1} more Blend`
           : `${primarySeed.title} — ${primarySeed.artist} Radio`);
 
-    const created = this.playlistRepo.createPlaylist({
-      name: playlistName,
-      seedRatingKey: primarySeed.ratingKey,
-      seedRatingKeys: seedTracks.map((t) => t.ratingKey),
-      seedMode,
-      targetLimit,
-      status: 'building',
-    });
-
-    const playlistId = created.id;
+    let playlistId: number;
+    let hadPlexSync = false;
+    if (params.existingPlaylistId !== undefined) {
+      const reset = this.playlistRepo.resetPlaylistForRegeneration(params.existingPlaylistId);
+      if (!reset) {
+        throw new Error(`Playlist #${params.existingPlaylistId} not found.`);
+      }
+      playlistId = reset.id;
+      hadPlexSync = Boolean(reset.plexPlaylistId);
+    } else {
+      const created = this.playlistRepo.createPlaylist({
+        name: playlistName,
+        seedRatingKey: primarySeed.ratingKey,
+        seedRatingKeys: seedTracks.map((t) => t.ratingKey),
+        seedMode,
+        targetLimit,
+        status: 'building',
+      });
+      playlistId = created.id;
+    }
 
     const usedRatingKeys = new Set<string>();
     const usedCanonicalKeys = new Set<string>();
@@ -976,7 +1011,7 @@ export class PlaylistChainService {
       effectiveBacktrackDepth: config.backtrackDepth,
       bridgeContext,
       bridgeTargetSeed: targetBridgeSeed ?? undefined,
-      completionStatus: () => 'draft',
+      completionStatus: () => (hadPlexSync ? 'modified' : 'draft'),
       onEvent: params.onEvent,
       signal: params.signal,
     });
@@ -1174,6 +1209,13 @@ export class PlaylistChainService {
     hopSkippedMissing: number;
     hopSkippedDuplicate: number;
     hopSkippedFiltered: number;
+    hopMissingCandidates: Array<{
+      canonicalKey: string;
+      recordingMbid: string | null;
+      artist: string;
+      title: string;
+      score: number | null;
+    }>;
   }> {
     let currentSeed = params.currentSeed;
     const {
@@ -1215,6 +1257,13 @@ export class PlaylistChainService {
     let hopSkippedMissing = 0;
     let hopSkippedDuplicate = 0;
     let hopSkippedFiltered = 0;
+    const hopMissingCandidates: Array<{
+      canonicalKey: string;
+      recordingMbid: string | null;
+      artist: string;
+      title: string;
+      score: number | null;
+    }> = [];
     let cooldownFallback: {
       track: LibraryTrack;
       score: number;
@@ -1274,6 +1323,7 @@ export class PlaylistChainService {
         hopSkippedMissing += res.skippedMissing;
         hopSkippedDuplicate += res.skippedDuplicate;
         hopSkippedFiltered += res.skippedFiltered;
+        hopMissingCandidates.push(...res.missingCandidates);
 
         if (res.freshMatch) {
           matchedNext = res.freshMatch.track;
@@ -1312,6 +1362,7 @@ export class PlaylistChainService {
           hopSkippedMissing += res.skippedMissing;
           hopSkippedDuplicate += res.skippedDuplicate;
           hopSkippedFiltered += res.skippedFiltered;
+          hopMissingCandidates.push(...res.missingCandidates);
 
           if (res.freshMatch) {
             matchedNext = res.freshMatch.track;
@@ -1392,6 +1443,7 @@ export class PlaylistChainService {
       hopSkippedMissing,
       hopSkippedDuplicate,
       hopSkippedFiltered,
+      hopMissingCandidates,
     };
   }
 
@@ -1650,6 +1702,9 @@ export class PlaylistChainService {
         totalSkippedMissing += hopSkippedMissing;
         totalSkippedDuplicate += hopSkippedDuplicate;
         totalSkippedFiltered += hopSkippedFiltered;
+        if (hopResult.hopMissingCandidates.length > 0) {
+          this.playlistRepo.recordMissingTracks(playlistId, hopResult.hopMissingCandidates);
+        }
 
         if (!matchedNext) {
           activeCursor.exhaustedSeeds.add(currentSeed.ratingKey);

@@ -9,6 +9,7 @@ import type {
   PlaylistDetail,
   PlaylistSummary,
   PublicSettings,
+  UpdatePlaylistScheduleRequest,
   UpdateSettingsPayload,
 } from '../../shared/types';
 import {
@@ -29,9 +30,11 @@ import {
   removeTrackFromPlaylistApi,
   renamePlaylistApi,
   reorderPlaylistTracksApi,
+  runPlaylistScheduleNow,
   saveSettings,
   swapPlaylistTrackApi,
   syncLibraryNow,
+  updatePlaylistSchedule,
   syncPlaylistToPlexApi,
 } from './api';
 import { ChainProgress } from './components/ChainProgress';
@@ -562,6 +565,22 @@ export function App() {
               onContinueChain={(params) => void handleContinueChain(params)}
               onSyncToPlex={handleSyncPlaylistToPlex}
               onPullFromPlex={handlePullPlexPlaylist}
+              onUpdateSchedule={async (payload: UpdatePlaylistScheduleRequest) => {
+                const updated = await updatePlaylistSchedule(activePlaylist.id, payload);
+                setActivePlaylist(updated);
+                setPlaylists(await fetchPlaylists());
+                announcePolite(
+                  updated.scheduleIntervalMinutes > 0
+                    ? `Schedule saved for ${updated.name}.`
+                    : `Schedule disabled for ${updated.name}.`,
+                );
+              }}
+              onRunScheduleNow={async () => {
+                const updated = await runPlaylistScheduleNow(activePlaylist.id);
+                setActivePlaylist(updated);
+                setPlaylists(await fetchPlaylists());
+                announcePolite(`Scheduled refresh completed for ${updated.name}.`);
+              }}
               onNewChain={() => {
                 setActivePlaylist(null);
                 setBanner(null);

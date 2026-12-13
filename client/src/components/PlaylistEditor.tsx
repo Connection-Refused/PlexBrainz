@@ -4,7 +4,9 @@ import type {
   LibraryFilterOptions,
   LibraryTrack,
   PlaylistDetail,
+  PlaylistScheduleMode,
   PublicSettings,
+  UpdatePlaylistScheduleRequest,
 } from '../../../shared/types';
 import { fetchPlaylistContextTags, formatDuration, searchLibraryTracks } from '../api';
 import {
@@ -26,6 +28,7 @@ import {
   UploadCloudIcon,
 } from './Icons';
 import { TrackArt } from './TrackArt';
+import { MissingTracksDialog } from './MissingTracksDialog';
 
 interface PlaylistEditorProps {
   playlist: PlaylistDetail;
@@ -42,6 +45,8 @@ interface PlaylistEditorProps {
   onContinueChain: (params: ContinueChainRequest) => void;
   onSyncToPlex: () => Promise<void>;
   onPullFromPlex: () => Promise<void>;
+  onUpdateSchedule: (payload: UpdatePlaylistScheduleRequest) => Promise<void>;
+  onRunScheduleNow: () => Promise<void>;
   onNewChain: () => void;
 }
 
@@ -75,9 +80,20 @@ export function PlaylistEditor({
   onContinueChain,
   onSyncToPlex,
   onPullFromPlex,
+  onUpdateSchedule,
+  onRunScheduleNow,
   onNewChain,
 }: PlaylistEditorProps) {
   const [nameInput, setNameInput] = useState(playlist.name);
+  const [showMissingDialog, setShowMissingDialog] = useState(false);
+  const [showSchedulePanel, setShowSchedulePanel] = useState(false);
+  const [scheduleInterval, setScheduleInterval] = useState(playlist.scheduleIntervalMinutes);
+  const [scheduleMode, setScheduleMode] = useState<PlaylistScheduleMode>(playlist.scheduleMode);
+  const [scheduleRotateCount, setScheduleRotateCount] = useState(playlist.scheduleRotateCount);
+  const [scheduleAutoSync, setScheduleAutoSync] = useState(playlist.scheduleAutoSync);
+  const [savingSchedule, setSavingSchedule] = useState(false);
+  const [runningSchedule, setRunningSchedule] = useState(false);
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
   const [nameError, setNameError] = useState<string | null>(null);
   const [savingName, setSavingName] = useState(false);
   const [swappingTrackId, setSwappingTrackId] = useState<number | null>(null);
@@ -125,7 +141,13 @@ export function PlaylistEditor({
     setNameInput(playlist.name);
     setNameError(null);
     setShowContinuePanel(false);
+    setShowSchedulePanel(false);
     setAdditionalError(null);
+    setScheduleInterval(playlist.scheduleIntervalMinutes);
+    setScheduleMode(playlist.scheduleMode);
+    setScheduleRotateCount(playlist.scheduleRotateCount);
+    setScheduleAutoSync(playlist.scheduleAutoSync);
+    setScheduleError(null);
     const lastTrack = playlist.tracks[playlist.tracks.length - 1];
     setContinueSeedKey(lastTrack ? lastTrack.ratingKey : '');
     const defaultAdd = Math.min(10, Math.max(1, 200 - playlist.tracks.length));
@@ -295,6 +317,26 @@ export function PlaylistEditor({
               {stopNote}
             </p>
           )}
+
+          {playlist.scheduleIntervalMinutes > 0 && (
+            <p className="field-hint" style={{ marginTop: '0.35rem' }}>
+              Auto-refresh: every{' '}
+              {playlist.scheduleIntervalMinutes >= 1440
+                ? `${Math.round(playlist.scheduleIntervalMinutes / 1440)}d`
+                : `${Math.round(playlist.scheduleIntervalMinutes / 60)}h`}{' '}
+              ({playlist.scheduleMode === 'rotate' ? `rotate ${playlist.scheduleRotateCount}` : 'regenerate'})
+              {playlist.scheduleAutoSync ? ' · auto-sync' : ''}
+              {playlist.scheduleNextRunAt
+                ? ` · Next: ${new Date(playlist.scheduleNextRunAt).toLocaleString()}`
+                : ''}
+              {playlist.scheduleLastRunAt
+                ? ` · Last: ${playlist.scheduleLastStatus ?? 'ran'} (${new Date(playlist.scheduleLastRunAt).toLocaleString()})`
+                : ''}
+              {playlist.scheduleLastStatus === 'error' && playlist.scheduleLastError
+                ? ` — ${playlist.scheduleLastError}`
+                : ''}
+            </p>
+          )}
         </div>
 
         <div className="playlist-actions">
@@ -363,12 +405,167 @@ export function PlaylistEditor({
             <span>Add Track</span>
           </button>
 
+          <button
+            type="button"
+            className="btn"
+            aria-expanded={showSchedulePanel}
+            aria-controls="schedule-playlist-drawer"
+            disabled={building || runningSchedule}
+            onClick={() => {
+              setShowSchedulePanel((prev) => !prev);
+              setShowContinuePanel(false);
+              setShowAddPanel(false);
+            }}
+          >
+            <span>
+              {playlist.scheduleIntervalMinutes > 0 ? 'Schedule (Active)' : 'Schedule'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            disabled={building}
+            onClick={() => setShowMissingDialog(true)}
+            title="View ListenBrainz recommendations skipped because they are missing from your library"
+          >
+            <span>Missing Matches</span>
+          </button>
+
           <button type="button" className="btn btn-ghost" disabled={building} onClick={onNewChain}>
             <SparkChainIcon size={16} />
             <span>New Chain</span>
           </button>
         </div>
       </div>
+
+      {showSchedulePanel && (
+        <div
+          id="schedule-playlist-drawer"
+          className="panel"
+          style={{ marginBottom: '1rem', backgroundColor: 'var(--bg-canvas)' }}
+        >
+          <form
+            className="form-stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              setSavingSchedule(true);
+              setScheduleError(null);
+              void onUpdateSchedule({
+                scheduleIntervalMinutes: scheduleInterval,
+                scheduleMode,
+                scheduleRotateCount,
+                scheduleAutoSync,
+              })
+                .then(() => setShowSchedulePanel(false))
+                .catch((err) =>
+                  setScheduleError(
+                    err instanceof Error ? err.message : 'Failed to save schedule.',
+                  ),
+                )
+                .finally(() => setSavingSchedule(false));
+            }}
+          >
+            <div className="chain-controls-grid">
+              <div className="form-group">
+                <label htmlFor="schedule-interval-select">Refresh Schedule</label>
+                <select
+                  id="schedule-interval-select"
+                  value={String(scheduleInterval)}
+                  onChange={(e) => setScheduleInterval(Number(e.target.value))}
+                >
+                  <option value="0">Disabled (manual only)</option>
+                  <option value="360">Every 6 hours</option>
+                  <option value="720">Every 12 hours</option>
+                  <option value="1440">Daily (24 hours)</option>
+                  <option value="10080">Weekly (7 days)</option>
+                </select>
+              </div>
+
+              <div className="form-group">
+                <label htmlFor="schedule-mode-select">Refresh Mode</label>
+                <select
+                  id="schedule-mode-select"
+                  value={scheduleMode}
+                  onChange={(e) => setScheduleMode(e.target.value as PlaylistScheduleMode)}
+                >
+                  <option value="regenerate">Regenerate from seed</option>
+                  <option value="rotate">Rotate oldest N tracks</option>
+                </select>
+              </div>
+
+              {scheduleMode === 'rotate' && (
+                <div className="form-group">
+                  <label htmlFor="schedule-rotate-count">Tracks to rotate</label>
+                  <input
+                    id="schedule-rotate-count"
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={scheduleRotateCount}
+                    onChange={(e) => {
+                      const n = Math.floor(Number(e.target.value));
+                      if (Number.isFinite(n)) {
+                        setScheduleRotateCount(Math.max(1, Math.min(100, n)));
+                      }
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="checkbox-row">
+              <input
+                id="schedule-auto-sync"
+                type="checkbox"
+                checked={scheduleAutoSync}
+                onChange={(e) => setScheduleAutoSync(e.target.checked)}
+              />
+              <label htmlFor="schedule-auto-sync">
+                Automatically sync updated playlist to Plex after scheduled refresh
+              </label>
+            </div>
+
+            {scheduleError && (
+              <p className="field-error" role="alert">
+                <AlertIcon size={15} />
+                <span>{scheduleError}</span>
+              </p>
+            )}
+
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <button type="submit" className="btn btn-primary" disabled={savingSchedule}>
+                {savingSchedule ? 'Saving…' : 'Save Schedule'}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={runningSchedule || savingSchedule}
+                onClick={() => {
+                  setRunningSchedule(true);
+                  setScheduleError(null);
+                  void onRunScheduleNow()
+                    .catch((err) =>
+                      setScheduleError(
+                        err instanceof Error ? err.message : 'Scheduled refresh failed.',
+                      ),
+                    )
+                    .finally(() => setRunningSchedule(false));
+                }}
+              >
+                {runningSchedule ? 'Running…' : 'Run Now'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setShowSchedulePanel(false)}
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {showContinuePanel && (
         <div
@@ -686,6 +883,16 @@ export function PlaylistEditor({
           </table>
         </div>
       )}
+
+      <MissingTracksDialog
+        open={showMissingDialog}
+        playlistId={playlist.id}
+        playlistName={playlist.name}
+        hasLidarrConfigured={Boolean(
+          defaultControls?.lidarrUrl && defaultControls?.hasLidarrApiKey,
+        )}
+        onClose={() => setShowMissingDialog(false)}
+      />
     </section>
   );
 }

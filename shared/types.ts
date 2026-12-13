@@ -31,6 +31,10 @@ export type ChainStopReason = 'limit_reached' | 'dead_end' | 'cancelled' | 'erro
 
 export type SeedChainMode = 'single' | 'blend' | 'bridge';
 
+export type PlaylistScheduleMode = 'regenerate' | 'rotate';
+
+export type PlaylistScheduleStatus = 'success' | 'error';
+
 export interface PlaylistTrack {
   id: number;
   playlistId: number;
@@ -59,8 +63,23 @@ export interface PlaylistSummary {
   plexSyncedAt: string | null;
   trackCount: number;
   totalDurationMs: number;
+  scheduleIntervalMinutes: number;
+  scheduleMode: PlaylistScheduleMode;
+  scheduleRotateCount: number;
+  scheduleAutoSync: boolean;
+  scheduleLastRunAt: string | null;
+  scheduleLastStatus: PlaylistScheduleStatus | null;
+  scheduleLastError: string | null;
+  scheduleNextRunAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface UpdatePlaylistScheduleRequest {
+  scheduleIntervalMinutes: number;
+  scheduleMode?: PlaylistScheduleMode;
+  scheduleRotateCount?: number;
+  scheduleAutoSync?: boolean;
 }
 
 export interface PlaylistDetail extends PlaylistSummary {
@@ -105,6 +124,11 @@ export interface AppSettings {
   defaultArtistCooldown: number;
   defaultDiscoveryBias: number;
   defaultSimilarLimit: number;
+  lidarrUrl: string;
+  lidarrApiKey: string;
+  lidarrQualityProfileId: number | null;
+  lidarrMetadataProfileId: number | null;
+  lidarrRootFolderPath: string;
 }
 
 export interface PublicSettings {
@@ -116,17 +140,63 @@ export interface PublicSettings {
   defaultArtistCooldown: number;
   defaultDiscoveryBias: number;
   defaultSimilarLimit: number;
+  lidarrUrl: string;
+  hasLidarrApiKey: boolean;
+  lidarrQualityProfileId: number | null;
+  lidarrMetadataProfileId: number | null;
+  lidarrRootFolderPath: string;
 }
 
 export interface UpdateSettingsPayload {
   plexUrl?: string;
   plexToken?: string;
+  plexMachineId?: string;
   clearPlexToken?: boolean;
   plexSectionIds?: string[];
   syncIntervalMinutes?: number;
   defaultArtistCooldown?: number;
   defaultDiscoveryBias?: number;
   defaultSimilarLimit?: number;
+  lidarrUrl?: string;
+  lidarrApiKey?: string;
+  clearLidarrApiKey?: boolean;
+  lidarrQualityProfileId?: number | null;
+  lidarrMetadataProfileId?: number | null;
+  lidarrRootFolderPath?: string;
+}
+
+export interface PlexPinStartResult {
+  pinId: number;
+  code: string;
+  authUrl: string;
+  clientIdentifier: string;
+  expiresAt: string | null;
+}
+
+export interface PlexServerConnection {
+  uri: string;
+  local: boolean;
+  relay: boolean;
+  protocol: string;
+  address: string;
+  port: number;
+}
+
+export interface PlexServerResource {
+  name: string;
+  machineIdentifier: string;
+  owned: boolean;
+  productVersion: string;
+  connections: PlexServerConnection[];
+  preferredUri: string;
+}
+
+export interface PlexPinPollResult {
+  authorized: boolean;
+  authToken?: string;
+  expiresAt?: string | null;
+  servers?: PlexServerResource[];
+  error?: string;
 }
 
 export interface SyncRunRecord {
@@ -255,4 +325,45 @@ export interface BulkImportPlexPlaylistsResult {
   imported: ImportPlexPlaylistResult[];
   failed: Array<{ plexPlaylistId: string; error: string }>;
   results: BulkImportPlexPlaylistItemResult[];
+}
+
+export interface MissingTrackRecord {
+  id: number;
+  playlistId: number;
+  canonicalKey: string;
+  recordingMbid: string | null;
+  artist: string;
+  title: string;
+  hitCount: number;
+  bestScore: number | null;
+  lastSeenAt: string;
+}
+
+export interface LidarrProfileOption {
+  id: number;
+  name: string;
+}
+
+export interface LidarrRootFolderOption {
+  id: number;
+  path: string;
+  freeSpace?: number;
+}
+
+export interface LidarrTestResult {
+  ok: boolean;
+  version?: string;
+  qualityProfiles?: LidarrProfileOption[];
+  metadataProfiles?: LidarrProfileOption[];
+  rootFolders?: LidarrRootFolderOption[];
+  error?: string;
+}
+
+export interface AddToLidarrResult {
+  ok: boolean;
+  alreadyExists?: boolean;
+  artistName?: string;
+  albumTitle?: string;
+  releaseGroupMbid?: string;
+  error?: string;
 }

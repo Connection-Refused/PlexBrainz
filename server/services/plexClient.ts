@@ -1,6 +1,11 @@
 import { normalizePlexUrl } from '../config.js';
 import type { UpsertTrackInput } from '../db/trackRepo.js';
-import type { PlexMusicSection } from '../../shared/types.js';
+import type {
+  PlexMusicSection,
+  PlexPinStartResult,
+  PlexServerConnection,
+  PlexServerResource,
+} from '../../shared/types.js';
 
 export type FetchLike = typeof globalThis.fetch;
 
@@ -640,5 +645,180 @@ export class PlexClient {
       contentType,
       buffer: Buffer.from(arrayBuffer),
     };
+  }
+
+  private buildPlexTvHeaders(clientIdentifier: string, authToken?: string): Record<string, string> {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'X-Plex-Product': this.productName,
+      'X-Plex-Version': this.productVersion,
+      'X-Plex-Client-Identifier': clientIdentifier,
+    };
+    if (authToken) {
+      headers['X-Plex-Token'] = authToken;
+    }
+    return headers;
+  }
+
+  private async requestPlexTvJson<T>(
+    url: string,
+    clientIdentifier: string,
+    method: 'GET' | 'POST' = 'GET',
+    authToken?: string,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    let response: Response;
+    try {
+      response = await this.fetchFn(url, {
+        method,
+        headers: this.buildPlexTvHeaders(clientIdentifier, authToken),
+        signal,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new PlexClientError(`Failed to reach plex.tv: ${msg}`);
+    }
+
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      throw new PlexClientError(
+        `plex.tv returned HTTP ${response.status}${text ? `: ${text.slice(0, 200)}` : ''}`,
+        response.status,
+      );
+    }
+
+    try {
+      return (await response.json()) as T;
+    } catch {
+      throw new PlexClientError('plex.tv returned invalid JSON.', response.status);
+    }
+  }
+
+  async createAuthPin(clientIdentifier: string, signal?: AbortSignal): Promise<PlexPinStartResult> {
+    const raw = await this.requestPlexTvJson<{
+      id?: number;
+      code?: string;
+      expiresAt?: string | null;
+    }>('https://plex.tv/api/v2/pins?strong=true', clientIdentifier, 'POST', undefined, signal);
+
+    if (typeof raw.id !== 'number' || !raw.code) {
+      throw new PlexClientError('plex.tv did not return a valid PIN id and code.');
+    }
+
+    const params = new URLSearchParams({
+      clientID: clientIdentifier,
+      code: raw.code,
+      'context[device][product]': this.productName,
+      'context[device][version]': this.productVersion,
+    });
+
+    return {
+      pinId: raw.id,
+      code: raw.code,
+      authUrl: `https://app.plex.tv/auth#?${params.toString()}`,
+      clientIdentifier,
+      expiresAt: raw.expiresAt ?? null,
+    };
+  }
+
+  async checkAuthPin(
+    pinId: number,
+    clientIdentifier: string,
+    signal?: AbortSignal,
+  ): Promise<{ authorized: boolean; authToken: string | null; expiresAt: string | null }> {
+    const raw = await this.requestPlexTvJson<{
+      id?: number;
+      code?: string;
+      authToken?: string | null;
+      expiresAt?: string | null;
+    }>(`https://plex.tv/api/v2/pins/${pinId}`, clientIdentifier, 'GET', undefined, signal);
+
+    const token = typeof raw.authToken === 'string' && raw.authToken.trim() !== '' ? raw.authToken.trim() : null;
+    return {
+      authorized: token !== null,
+      authToken: token,
+      expiresAt: raw.expiresAt ?? null,
+    };
+  }
+
+  async getAccountResources(
+    authToken: string,
+    clientIdentifier: string,
+    signal?: AbortSignal,
+  ): Promise<PlexServerResource[]> {
+    interface RawConnection {
+      uri?: string;
+      local?: boolean;
+      relay?: boolean;
+      protocol?: string;
+      address?: string;
+      port?: number;
+    }
+    interface RawResource {
+      name?: string;
+      clientIdentifier?: string;
+      provides?: string;
+      owned?: boolean;
+      productVersion?: string;
+      connections?: RawConnection[];
+    }
+
+    const raw = await this.requestPlexTvJson<RawResource[]>(
+      'https://plex.tv/api/v2/resources?includeHttps=1&includeRelay=1',
+      clientIdentifier,
+      'GET',
+      authToken,
+      signal,
+    );
+
+    if (!Array.isArray(raw)) {
+      return [];
+    }
+
+    const servers: PlexServerResource[] = [];
+    for (const entry of raw) {
+      const provides = String(entry.provides ?? '')
+        .split(',')
+        .map((s) => s.trim());
+      if (!provides.includes('server') || !entry.clientIdentifier) continue;
+
+      const connections: PlexServerConnection[] = (entry.connections ?? [])
+        .filter((c): c is RawConnection & { uri: string } => typeof c.uri === 'string' && c.uri.trim() !== '')
+        .map((c) => ({
+          uri: normalizePlexUrl(c.uri),
+          local: Boolean(c.local),
+          relay: Boolean(c.relay),
+          protocol: String(c.protocol ?? 'http'),
+          address: String(c.address ?? ''),
+          port: Number(c.port ?? 32400) || 32400,
+        }));
+
+      if (connections.length === 0) continue;
+
+      const sortedConnections = [...connections].sort((a, b) => {
+        const rank = (c: PlexServerConnection) => {
+          if (c.local && !c.relay) return 0;
+          if (!c.relay) return 1;
+          return 2;
+        };
+        return rank(a) - rank(b);
+      });
+
+      servers.push({
+        name: entry.name ? String(entry.name) : 'Plex Media Server',
+        machineIdentifier: String(entry.clientIdentifier),
+        owned: Boolean(entry.owned),
+        productVersion: entry.productVersion ? String(entry.productVersion) : '',
+        connections: sortedConnections,
+        preferredUri: sortedConnections[0]!.uri,
+      });
+    }
+
+    servers.sort((a, b) => {
+      if (a.owned !== b.owned) return a.owned ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+
+    return servers;
   }
 }
